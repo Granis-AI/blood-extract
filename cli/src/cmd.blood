@@ -1,0 +1,152 @@
+namespace cli;
+
+fn print(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())? } catch { std.sys.IoError { .. } => () }
+}
+
+fn make_row(seed: u64) -> Vec<f32> {
+    let row: Vec<f32> = Vec.with_capacity(512u64)
+    let div: f32 = match seed % 3u64 {
+        0u64 => 1.0f32,
+        1u64 => 16.0f32,
+        _ => 256.0f32,
+    }
+    for j in 0u64..512u64 {
+        let v: f32 = if seed < 3u64 {
+            (seed.to_i64() - 1i64).to_f32()
+        } else {
+            let num = (j * 73u64 + seed * 151u64 + j * seed * 7u64) % 257u64
+            (num.to_i64() - 40i64).to_f32() / div
+        }
+        row.push(v)
+    }
+    row
+}
+
+fn verify_phase0() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let model_paths: Vec<str> = [
+        "weights/tiny.bin",
+        "weights/tiny-v10c-mc.bin",
+        "weights/tiny-v10d-mc.bin",
+        "weights/tiny-v10e-mc.bin",
+    ]
+    let forests_json = try { std.sys.Fs.read_text("fixtures/forests.json")? } catch {
+        std.sys.IoError { .. } => { print("error: cannot read fixtures/forests.json\n"); return 1 }
+        std.Malformed { .. } => { print("error: malformed fixtures/forests.json\n"); return 1 }
+    }
+    let expected_rows = try { std.json.decode<Vec<Vec<f64>>>(forests_json)? } catch {
+        std.json.Bad { .. } => { print("error: invalid json in forests.json\n"); return 1 }
+    }
+    if expected_rows.len() != 128u64 {
+        print("error: expected 128 rows in forests.json\n")
+        return 1
+    }
+
+    let max_diff: f64 = 0.0
+    let total_checks: u64 = 0u64
+    let exact_zero: u64 = 0u64
+    let v10c_bytes: Vec<u8> = []
+
+    for m in 0u64..4u64 {
+        let raw = try { std.sys.Fs.read(model_paths[m])? } catch {
+            std.sys.IoError { .. } => { print("error: cannot read ${model_paths[m]}\n"); return 1 }
+        }
+        if m == 1u64 {
+            v10c_bytes = raw.clone()
+        }
+        let bundle = try { core.WeightsBundle.parse(raw.view_of())? } catch {
+            core.ExtractError.InvalidCheckpoint | core.ExtractError.InvalidInput => {
+                print("error: invalid checkpoint ${model_paths[m]}\n")
+                return 1
+            }
+        }
+        for seed in 0u64..32u64 {
+            let row = make_row(seed)
+            let exp_row = expected_rows[m * 32u64 + seed]
+            for h in 0u64..10u64 {
+                let got = try { core.score_forest(bundle.forests[h], row.view_of())? } catch {
+                    core.ExtractError.InvalidCheckpoint | core.ExtractError.InvalidInput => {
+                        print("error: scoring failed\n")
+                        return 1
+                    }
+                }
+                let exp_f32 = exp_row[h + 1u64].to_f32()
+                let diff = std.f64.abs(got.to_f64() - exp_f32.to_f64())
+                if diff == 0.0 {
+                    exact_zero = exact_zero + 1u64
+                }
+                if diff > max_diff {
+                    max_diff = diff
+                }
+                total_checks = total_checks + 1u64
+            }
+        }
+    }
+    print("forests: ${total_checks} checks, exact_zero=${exact_zero}, max_abs_diff=${max_diff}\n")
+
+    // Verify prune.json (15 cases)
+    let prune_json = try { std.sys.Fs.read_text("fixtures/prune.json")? } catch {
+        std.sys.IoError { .. } => { print("error: cannot read fixtures/prune.json\n"); return 1 }
+        std.Malformed { .. } => { print("error: malformed fixtures/prune.json\n"); return 1 }
+    }
+    let prune_rows = try { std.json.decode<Vec<Vec<str>>>(prune_json)? } catch {
+        std.json.Bad { .. } => { print("error: invalid json in prune.json\n"); return 1 }
+    }
+    let prune_pass: u64 = 0u64
+    let prune_total = prune_rows.len()
+    for i in 0u64..prune_total {
+        let input = prune_rows[i][0]
+        let expected = prune_rows[i][1]
+        let got = core.trim_page(input)
+        if got == expected {
+            prune_pass = prune_pass + 1u64
+        } else {
+            print("prune mismatch at case ${i}: got=[${got}] want=[${expected}]\n")
+        }
+    }
+    print("prune: ${prune_pass}/${prune_total} exact matches\n")
+
+    // Microbenchmark: 1000 warmed iterations of trim_page + score_forest (V10C body head)
+    let sample_html = "<html><head><title>Why we batched our writes</title></head><body><nav><a href='/'>Home</a><a href='/docs'>Docs</a></nav><script>var x=1;</script><article><h1>Why we batched our writes</h1><p>Our crawler used to write one row per request. Most of its time went into waiting for the database to reply.</p><p>We grouped the rows into batches of 100. The same worker could now save a hundred articles in a single round trip.</p></article><footer>Copyright 2026</footer></body></html>"
+    let v10c_bundle = try { core.WeightsBundle.parse(v10c_bytes.view_of())? } catch {
+        core.ExtractError.InvalidCheckpoint | core.ExtractError.InvalidInput => return 1
+    }
+    let bench_row = make_row(7u64)
+    for _ in 0u64..100u64 {
+        let _ = core.trim_page(sample_html)
+        let _ = try { core.score_forest(v10c_bundle.forests[3u64], bench_row.view_of())? } catch {
+            core.ExtractError.InvalidCheckpoint | core.ExtractError.InvalidInput => 0.0f32
+        }
+    }
+    let times: Vec<u64> = Vec.with_capacity(1000u64)
+    for _ in 0u64..1000u64 {
+        let t0 = std.sys.Clock.now()
+        let _ = core.trim_page(sample_html)
+        let _ = try { core.score_forest(v10c_bundle.forests[3u64], bench_row.view_of())? } catch {
+            core.ExtractError.InvalidCheckpoint | core.ExtractError.InvalidInput => 0.0f32
+        }
+        let t1 = std.sys.Clock.now()
+        let dt = if t1 >= t0 { t1 - t0 } else { 0u64 }
+        times.push(dt)
+    }
+    times.sort()
+    let p50_us = times[500u64].to_f64() / 1000.0
+    let p95_us = times[950u64].to_f64() / 1000.0
+    print("bench (trim_page + score_forest body, n=1000): p50=${p50_us} us p95=${p95_us} us\n")
+
+    if prune_pass != prune_total || max_diff != 0.0 {
+        return 1
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 0u64 && args[0] == "verify-phase0" {
+            return verify_phase0()
+        }
+        print("blood-extract ${core.version()} (Phase 0 spike — run with: verify-phase0)\n")
+        0u8
+    }
+}

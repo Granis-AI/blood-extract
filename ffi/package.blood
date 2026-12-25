@@ -1,0 +1,11 @@
+Package {
+    name: "be_ffi"
+    caps: []
+    version: "0.1.0"
+    deps: [
+        Dep { name: "core", source: .Path { path: "../core" } }
+    ]
+    ffi: Ffi {
+        symbols: ["be_version_len", "be_trim_page", "be_score_head"]
+    }
+}

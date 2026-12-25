@@ -1,0 +1,250 @@
+namespace core;
+
+// Fixed-order Tiny checkpoint parser and evaluator.
+// Trees are flat: left child is node[i + 1], right child is node[node.right].
+// All bounds and finiteness are checked explicitly so malformed inputs fail
+// with ExtractError rather than trapping.
+
+@derive(Copy, Eq)
+pub enum Version {
+    Stock,
+    V10C,
+    V10D,
+    V10E,
+}
+
+@derive(Copy)
+pub struct Limits {
+    is_article: f32,
+    body_block: f32,
+    date_missing: f32,
+    author: f32,
+}
+
+@derive(Copy, Eq)
+pub enum Head {
+    Article,
+    Title,
+    Date,
+    Body,
+    Author,
+    Author2,
+    Presence,
+    Edge,
+    Table,
+    Brief,
+}
+
+pub fn head_index(h: Head) -> u64 {
+    match h {
+        .Article => 0u64,
+        .Title => 1u64,
+        .Date => 2u64,
+        .Body => 3u64,
+        .Author => 4u64,
+        .Author2 => 5u64,
+        .Presence => 6u64,
+        .Edge => 7u64,
+        .Table => 8u64,
+        .Brief => 9u64,
+    }
+}
+
+@derive(Copy)
+pub struct Node {
+    value: f32,
+    feature: u16,
+    right: u16,
+}
+
+pub struct Forest {
+    bias: f32,
+    roots: Vec<u16>,
+    nodes: Vec<Node>,
+    width: u64,
+}
+
+pub struct WeightsBundle {
+    limits: Limits,
+    version: Version,
+    forests: Vec<Forest>,
+}
+
+fn read_u16_le(bytes: [u8], pos: u64) -> u16 fails { ExtractError } {
+    if pos > bytes.len() || bytes.len() - pos < 2u64 {
+        fail ExtractError.InvalidCheckpoint
+    }
+    std.bytes.load_u16_le(bytes, pos)
+}
+
+fn read_f32_le(bytes: [u8], pos: u64) -> f32 fails { ExtractError } {
+    if pos > bytes.len() || bytes.len() - pos < 4u64 {
+        fail ExtractError.InvalidCheckpoint
+    }
+    let bits = std.bytes.load_u32_le(bytes, pos)
+    let x = std.f32.from_bits(bits)
+    if !std.f32.is_finite(x) {
+        fail ExtractError.InvalidCheckpoint
+    }
+    x
+}
+
+fn check_u16_index(n: u64) -> u16 fails { ExtractError } {
+    if n > 65535u64 {
+        fail ExtractError.InvalidCheckpoint
+    }
+    n.to_u16()
+}
+
+fn parse_forest(bytes: [u8], pos: u64) -> (Forest, u64) fails { ExtractError } {
+    let bias = read_f32_le(bytes, pos)?
+    let p = pos + 4u64
+    let count = read_u16_le(bytes, p)?.to_u64()
+    p = p + 2u64
+    let rem = if p <= bytes.len() { bytes.len() - p } else { 0u64 }
+    if count > rem / 2u64 {
+        fail ExtractError.InvalidCheckpoint
+    }
+
+    let roots: Vec<u16> = Vec.with_capacity(count)
+    let nodes: Vec<Node> = []
+    let pending: Vec<u16> = []
+    let width: u64 = 0u64
+
+    for _ in 0u64..count {
+        let root_idx = check_u16_index(nodes.len())?
+        roots.push(root_idx)
+        loop {
+            let idx = check_u16_index(nodes.len())?
+            let f = read_u16_le(bytes, p)?
+            p = p + 2u64
+            if f < 32768u16 {
+                let lo = read_u16_le(bytes, p)?
+                p = p + 2u64
+                let hi_bits = (f.to_u32() >> 9u32) << 16u32
+                let bits = (hi_bits | lo.to_u32()) << 10u32
+                let val = std.f32.from_bits(bits)
+                if !std.f32.is_finite(val) {
+                    fail ExtractError.InvalidCheckpoint
+                }
+                let feat = f & 511u16
+                let next_w = feat.to_u64() + 1u64
+                if next_w > width {
+                    width = next_w
+                }
+                nodes.push(Node { value: val, feature: feat, right: 0u16 })
+                pending.push(idx)
+            } else {
+                let val = (f.to_f32() - 49152.0f32) / 4096.0f32
+                nodes.push(Node { value: val, feature: 0u16, right: 0u16 })
+                if pending.is_empty() {
+                    break
+                }
+                let parent = pending.pop() catch { std.NotFound { .. } => break }
+                let right_idx = check_u16_index(nodes.len())?
+                let pn = nodes[parent.to_u64()]
+                nodes[parent.to_u64()] = Node { value: pn.value, feature: pn.feature, right: right_idx }
+            }
+        }
+    }
+
+    (Forest { bias: bias, roots: move roots, nodes: move nodes, width: width }, p)
+}
+
+fn bytes_eq(a: [u8], start: u64, lit: str) -> bool {
+    let n = lit.len()
+    if start > a.len() || a.len() - start != n {
+        return false
+    }
+    for i in 0u64..n {
+        if a[start + i] != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn WeightsBundle.parse(bytes: [u8]) -> WeightsBundle fails { ExtractError } {
+    let is_article = read_f32_le(bytes, 0u64)?
+    let body_block = read_f32_le(bytes, 4u64)?
+    let date_missing = read_f32_le(bytes, 8u64)?
+    let author = read_f32_le(bytes, 12u64)?
+    let limits = Limits {
+        is_article: is_article,
+        body_block: body_block,
+        date_missing: date_missing,
+        author: author,
+    }
+    let pos: u64 = 16u64
+    let forests: Vec<Forest> = Vec.with_capacity(10u64)
+    for _ in 0u64..10u64 {
+        let (f, next_pos) = parse_forest(bytes, pos)?
+        forests.push(move f)
+        pos = next_pos
+    }
+    let version = if pos == bytes.len() {
+        Version.Stock
+    } else if bytes_eq(bytes, pos, "V10C") {
+        Version.V10C
+    } else if bytes_eq(bytes, pos, "V10D") {
+        Version.V10D
+    } else if bytes_eq(bytes, pos, "V10E") {
+        Version.V10E
+    } else {
+        fail ExtractError.InvalidCheckpoint
+    }
+    WeightsBundle { limits: limits, version: version, forests: move forests }
+}
+
+pub fn WeightsBundle.forest(b: WeightsBundle, h: Head) -> view Forest {
+    b.forests[head_index(h)]
+}
+
+pub fn sigmoid(x: f64) -> f64 {
+    1.0 / (1.0 + std.f64.exp(0.0 - x))
+}
+
+// Accumulate leaf values in f64 (matching JS Number precision), then round once to f32.
+pub fn score_forest(forest: Forest, row: [f32]) -> f32 fails { ExtractError } {
+    if row.len() < forest.width {
+        fail ExtractError.InvalidInput
+    }
+    for i in 0u64..row.len() {
+        if !std.f32.is_finite(row[i]) {
+            fail ExtractError.InvalidInput
+        }
+    }
+    let sum: f64 = forest.bias.to_f64()
+    let n_nodes = forest.nodes.len()
+    for r in 0u64..forest.roots.len() {
+        let idx = forest.roots[r].to_u64()
+        loop {
+            if idx >= n_nodes {
+                fail ExtractError.InvalidCheckpoint
+            }
+            let node = forest.nodes[idx]
+            if node.right == 0u16 {
+                sum = sum + node.value.to_f64()
+                break
+            }
+            let feat = node.feature.to_u64()
+            if feat >= row.len() {
+                fail ExtractError.InvalidInput
+            }
+            if row[feat] <= node.value {
+                idx = idx + 1u64
+            } else {
+                idx = node.right.to_u64()
+            }
+        }
+    }
+    sigmoid(sum).to_f32()
+}
+
+pub fn score_bundle_head(bytes: [u8], head_idx: u64, row: [f32]) -> f32 fails { ExtractError } {
+    if head_idx >= 10u64 {
+        fail ExtractError.InvalidInput
+    }
+    let bundle = WeightsBundle.parse(bytes)?
+    score_forest(bundle.forests[head_idx], row)?
+}

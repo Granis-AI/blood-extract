@@ -1,0 +1,56 @@
+namespace core;
+
+fn push_u16_le(mut buf: Vec<u8>, v: u16) {
+    buf.push((v & 255u16).to_u8())
+    buf.push((v >> 8u16).to_u8())
+}
+
+test "nested left/right forest and threshold equality" {
+    let bytes: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 1u8, 0u8]
+    let words: Vec<u16> = [0x1e00u16, 0xe000u16, 1u16, 0u16, 49152u16, 53248u16, 2u16, 0u16, 45056u16, 57344u16]
+    for i in 0u64..words.len() {
+        push_u16_le(mut bytes, words[i])
+    }
+    let (forest, _) = parse_forest(bytes.view_of(), 0u64)?
+    let r0: Vec<f32> = [1.0f32, 0.0f32, 0.0f32]
+    let r1: Vec<f32> = [1.0f32, 1.0f32, 0.0f32]
+    let r2: Vec<f32> = [2.0f32, 0.0f32, 0.0f32]
+    let r3: Vec<f32> = [2.0f32, 0.0f32, 1.0f32]
+    assert score_forest(forest, r0.view_of())? == sigmoid(0.0).to_f32()
+    assert score_forest(forest, r1.view_of())? == sigmoid(1.0).to_f32()
+    assert score_forest(forest, r2.view_of())? == sigmoid(-1.0).to_f32()
+    assert score_forest(forest, r3.view_of())? == sigmoid(2.0).to_f32()
+
+    let short_row: Vec<f32> = [0.0f32]
+    let bad = try {
+        let _ = score_forest(forest, short_row.view_of())?
+        false
+    } catch {
+        ExtractError.InvalidInput => true,
+        ExtractError.InvalidCheckpoint => false,
+    }
+    assert bad
+
+    for n in 0u64..bytes.len() {
+        let rejected = try {
+            let _ = parse_forest(bytes.view_of()[0u64..n], 0u64)?
+            false
+        } catch {
+            ExtractError.InvalidCheckpoint => true,
+            ExtractError.InvalidInput => false,
+        }
+        assert rejected
+    }
+}
+
+test "rejects non-finite thresholds without trapping" {
+    let bytes: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0x3eu8, 0u8, 0xe0u8]
+    let rejected = try {
+        let _ = parse_forest(bytes.view_of(), 0u64)?
+        false
+    } catch {
+        ExtractError.InvalidCheckpoint => true,
+        ExtractError.InvalidInput => false,
+    }
+    assert rejected
+}

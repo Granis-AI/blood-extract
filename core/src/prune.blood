@@ -1,0 +1,913 @@
+namespace core;
+
+// Conservative zero-trap pre-parser for auxiliary HTML sections and React's
+// streamed HTML ($RC / $RS). Operates strictly over raw UTF-8 bytes so slicing
+// never traps on multi-byte character boundaries.
+
+const MAX_PAIRS: u64 = 64u64
+const MAX_DEPTH: u64 = 4096u64
+
+fn is_ascii_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+fn is_ascii_word(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn eq_ci_at(s: [u8], pos: u64, lit: str) -> bool {
+    let n = lit.len()
+    if pos > s.len() || s.len() - pos < n {
+        return false
+    }
+    for i in 0u64..n {
+        if lower_byte(s[pos + i]) != lower_byte(lit.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn eq_exact_at(s: [u8], pos: u64, lit: str) -> bool {
+    let n = lit.len()
+    if pos > s.len() || s.len() - pos < n {
+        return false
+    }
+    for i in 0u64..n {
+        if s[pos + i] != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+fn slice_eq_ci(s: [u8], start: u64, end: u64, lit: str) -> bool {
+    let n = lit.len()
+    if end < start || end - start != n || end > s.len() {
+        return false
+    }
+    eq_ci_at(s, start, lit)
+}
+
+fn slice_eq_bytes(s: [u8], a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    if a_end < a_start || b_end < b_start {
+        return false
+    }
+    let len = a_end - a_start
+    if len != b_end - b_start || a_end > s.len() || b_end > s.len() {
+        return false
+    }
+    for i in 0u64..len {
+        if s[a_start + i] != s[b_start + i] {
+            return false
+        }
+    }
+    true
+}
+
+fn contains_ci(s: [u8], start: u64, end: u64, needle: str) -> bool {
+    let n = needle.len()
+    if n == 0u64 {
+        return true
+    }
+    if end < start || end - start < n || end > s.len() {
+        return false
+    }
+    let last = end - n
+    for i in start..=last {
+        if eq_ci_at(s, i, needle) {
+            return true
+        }
+    }
+    false
+}
+
+fn find_byte(s: [u8], start: u64, end: u64, target: u8) -> Option<u64> {
+    if start >= end || end > s.len() {
+        return .None
+    }
+    for i in start..end {
+        if s[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_exact(s: [u8], start: u64, end: u64, needle: str) -> Option<u64> {
+    let n = needle.len()
+    if n == 0u64 {
+        return .Some(start)
+    }
+    if end < start || end - start < n || end > s.len() {
+        return .None
+    }
+    let last = end - n
+    for i in start..=last {
+        if eq_exact_at(s, i, needle) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn name_at(s: [u8], pos: u64, end: u64, name: str) -> bool {
+    let n = name.len()
+    if pos > end || end - pos < n {
+        return false
+    }
+    if !eq_ci_at(s, pos, name) {
+        return false
+    }
+    let after = pos + n
+    if after < end && is_ascii_word(s[after]) {
+        return false
+    }
+    true
+}
+
+fn aux_tag_id(s: [u8], pos: u64, end: u64) -> u8 {
+    if name_at(s, pos, end, "script") { return 1u8 }
+    if name_at(s, pos, end, "style") { return 2u8 }
+    if name_at(s, pos, end, "svg") { return 3u8 }
+    if name_at(s, pos, end, "nav") { return 4u8 }
+    if name_at(s, pos, end, "footer") { return 5u8 }
+    if name_at(s, pos, end, "noscript") { return 6u8 }
+    if name_at(s, pos, end, "form") { return 7u8 }
+    if name_at(s, pos, end, "aside") { return 8u8 }
+    0u8
+}
+
+fn is_valid_id(s: [u8], start: u64, end: u64, p0: u8) -> bool {
+    if end <= start + 2u64 {
+        return false
+    }
+    if s[start] != p0 || s[start + 1u64] != 58u8 {
+        return false
+    }
+    for i in (start + 2u64)..end {
+        if !is_ascii_word(s[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_js_trim_char(b: u8) -> bool {
+    is_ascii_space(b) || b == 11u8
+}
+
+fn trim_end_utf8_js(s: [u8], start: u64, end: u64) -> u64 {
+    let e = end
+    while e > start {
+        let last = s[e - 1u64]
+        if is_js_trim_char(last) {
+            e = e - 1u64
+        } else if e >= start + 3u64 && s[e - 3u64] == 0xEFu8 && s[e - 2u64] == 0xBBu8 && last == 0xBFu8 {
+            // UTF-8 BOM U+FEFF
+            e = e - 3u64
+        } else if e >= start + 2u64 && s[e - 2u64] == 0xC2u8 && last == 0xA0u8 {
+            // NBSP U+00A0
+            e = e - 2u64
+        } else if e >= start + 3u64 && s[e - 3u64] == 0xE2u8 && s[e - 2u64] == 0x80u8 && (last >= 0x80u8 && last <= 0x8Au8 || last == 0xA8u8 || last == 0xA9u8 || last == 0xAFu8) {
+            e = e - 3u64
+        } else if e >= start + 3u64 && s[e - 3u64] == 0xE1u8 && s[e - 2u64] == 0x9Au8 && last == 0x80u8 {
+            e = e - 3u64
+        } else if e >= start + 3u64 && s[e - 3u64] == 0xE2u8 && s[e - 2u64] == 0x81u8 && last == 0x9Fu8 {
+            e = e - 3u64
+        } else if e >= start + 3u64 && s[e - 3u64] == 0xE3u8 && s[e - 2u64] == 0x80u8 && last == 0x80u8 {
+            e = e - 3u64
+        } else {
+            break
+        }
+    }
+    e
+}
+
+@derive(Copy)
+struct Pair {
+    src_s: u64,
+    src_e: u64,
+    dst_s: u64,
+    dst_e: u64,
+}
+
+// Compute the start of the last 128 UTF-16 code units in s[body_s..body_e].
+// Returns (start, split_surrogate).
+fn tail_128_utf16(s: [u8], body_s: u64, body_e: u64) -> (u64, bool) {
+    let units: u64 = 0u64
+    let i = body_e
+    while i > body_s {
+        // Walk back to leading byte of UTF-8 codepoint.
+        let c_start = i - 1u64
+        while c_start > body_s && (s[c_start] & 0xC0u8) == 0x80u8 {
+            c_start = c_start - 1u64
+        }
+        let u: u64 = if s[c_start] >= 0xF0u8 { 2u64 } else { 1u64 }
+        if units + u > 128u64 {
+            let split = units == 127u64 && u == 2u64
+            return (i, split)
+        }
+        units = units + u
+        i = c_start
+    }
+    (body_s, false)
+}
+
+fn parse_stream_call(s: [u8], body_s: u64, body_e: u64) -> Option<Pair> {
+    let (tail_s, split) = tail_128_utf16(s, body_s, body_e)
+    let e = trim_end_utf8_js(s, tail_s, body_e)
+    if e > tail_s && s[e - 1u64] == 59u8 {
+        e = e - 1u64
+    }
+    // Find last ';' in tail_s..e.
+    let suf_s = tail_s
+    let has_semi = false
+    let k = e
+    while k > tail_s {
+        k = k - 1u64
+        if s[k] == 59u8 {
+            suf_s = k + 1u64
+            has_semi = true
+            break
+        }
+    }
+    if !has_semi && split {
+        return .None
+    }
+    // Must end with `")`
+    if e < suf_s + 2u64 || s[e - 2u64] != 34u8 || s[e - 1u64] != 41u8 {
+        return .None
+    }
+    let args_e = e - 2u64
+    let is_rc = eq_exact_at(s, suf_s, "$$RC(\"")
+    let is_rs = !is_rc && eq_exact_at(s, suf_s, "$$RS(\"")
+    if !is_rc && !is_rs {
+        return .None
+    }
+    let args_s = suf_s + 5u64
+    if args_s >= args_e {
+        return .None
+    }
+    let sep = find_exact(s, args_s, args_e, "\",\"")
+    let .Some(mid) = sep else { return .None }
+    let a_s = args_s
+    let a_e = mid
+    let b_s = mid + 3u64
+    let b_e = args_e
+    if is_rc {
+        if is_valid_id(s, a_s, a_e, 66u8) && is_valid_id(s, b_s, b_e, 83u8) {
+            return .Some(Pair { src_s: b_s, src_e: b_e, dst_s: a_s, dst_e: a_e })
+        }
+    } else {
+        if is_valid_id(s, a_s, a_e, 83u8) && is_valid_id(s, b_s, b_e, 80u8) {
+            return .Some(Pair { src_s: a_s, src_e: a_e, dst_s: b_s, dst_e: b_e })
+        }
+    }
+    .None
+}
+
+fn utf16_len_gt(s: [u8], start: u64, end: u64, limit: u64) -> bool {
+    let units: u64 = 0u64
+    for i in start..end {
+        let b = s[i]
+        if (b & 0xC0u8) == 0x80u8 {
+            continue
+        }
+        units = units + (if b >= 0xF0u8 { 2u64 } else { 1u64 })
+        if units > limit {
+            return true
+        }
+    }
+    false
+}
+
+fn has_hidden_input_type(s: [u8], start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let is_boundary = i == start || !is_ascii_word(s[i - 1u64])
+        if is_boundary && eq_ci_at(s, i, "type") && i + 4u64 <= end {
+            let j = i + 4u64
+            while j < end && is_ascii_space(s[j]) { j = j + 1u64 }
+            if j < end && s[j] == 61u8 {
+                j = j + 1u64
+                while j < end && is_ascii_space(s[j]) { j = j + 1u64 }
+                let quote: u8 = 0u8
+                if j < end && (s[j] == 34u8 || s[j] == 39u8) {
+                    quote = s[j]
+                    j = j + 1u64
+                }
+                if j + 6u64 <= end && eq_ci_at(s, j, "hidden") {
+                    let after = j + 6u64
+                    if quote != 0u8 {
+                        if after < end && s[after] == quote {
+                            return true
+                        }
+                    } else {
+                        if after >= end || is_ascii_space(s[after]) || s[after] == 47u8 || s[after] == 62u8 {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn is_hidden_state_form(s: [u8], start: u64, end: u64) -> bool {
+    let has_p = false
+    let i = start
+    while i < end {
+        let .Some(lt) = find_byte(s, i, end, 60u8) else { break }
+        let p = lt + 1u64
+        if name_at(s, p, end, "p") {
+            has_p = true
+        }
+        if name_at(s, p, end, "button") || name_at(s, p, end, "textarea") || name_at(s, p, end, "select") {
+            return false
+        }
+        if name_at(s, p, end, "input") {
+            let hdr_e = find_byte(s, p + 5u64, end, 62u8) ?? end
+            if !has_hidden_input_type(s, p + 5u64, hdr_e) {
+                return false
+            }
+        }
+        i = p
+    }
+    has_p
+}
+
+fn keep_section(tag_id: u8, s: [u8], start: u64, end: u64) -> bool {
+    // Keep if contains <article or <main
+    let i = start
+    while i < end {
+        let .Some(lt) = find_byte(s, i, end, 60u8) else { break }
+        let p = lt + 1u64
+        if name_at(s, p, end, "article") || name_at(s, p, end, "main") {
+            return true
+        }
+        i = p
+    }
+    if tag_id == 7u8 {
+        // form
+        return utf16_len_gt(s, start, end, 12000u64) || is_hidden_state_form(s, start, end)
+    }
+    if tag_id == 5u8 {
+        // footer
+        return contains_ci(s, start, end, "author")
+            || contains_ci(s, start, end, "byline")
+            || contains_ci(s, start, end, "ld+json")
+    }
+    false
+}
+
+fn aux_tag_end(s: [u8], start: u64, end: u64, budget: u64) -> (u8, u64, u64) {
+    // Returns (status, end_pos, remaining_budget):
+    // status 0 = none found, 1 = found, 2 = budget exhausted
+    let quote: u8 = 0u8
+    let b = budget
+    for i in start..end {
+        if b == 0u64 {
+            return (2u8, 0u64, 0u64)
+        }
+        b = b - 1u64
+        let ch = s[i]
+        if quote != 0u8 {
+            if ch == quote { quote = 0u8 }
+        } else if ch == 39u8 || ch == 34u8 {
+            quote = ch
+        } else if ch == 60u8 {
+            break
+        } else if ch == 62u8 {
+            return (1u8, i + 1u64, b)
+        }
+    }
+    (0u8, 0u64, b)
+}
+
+fn find_raw_close(s: [u8], start: u64, end: u64, tag_id: u8) -> Option<(u64, u64)> {
+    let tag_name = if tag_id == 1u8 { "script" } else { "style" }
+    let n = tag_name.len()
+    let i = start
+    while i + 2u64 + n < end {
+        if s[i] == 60u8 && s[i + 1u64] == 47u8 && eq_ci_at(s, i + 2u64, tag_name) {
+            let j = i + 2u64 + n
+            while j < end && is_ascii_space(s[j]) {
+                j = j + 1u64
+            }
+            if j < end && s[j] == 62u8 {
+                return .Some((i, j + 1u64))
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn find_raw_end_any(s: [u8], start: u64, end: u64, tag_s: u64, tag_e: u64) -> Option<u64> {
+    let n = tag_e - tag_s
+    let i = start
+    while i + 2u64 + n < end {
+        if s[i] == 60u8 && s[i + 1u64] == 47u8 && i + 2u64 + n <= end {
+            let matched = for k in 0u64..n {
+                if lower_byte(s[i + 2u64 + k]) != lower_byte(s[tag_s + k]) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched {
+                let j = i + 2u64 + n
+                if j < end && (is_ascii_space(s[j]) || s[j] == 62u8) {
+                    let .Some(gt) = find_byte(s, j, end, 62u8) else { return .None }
+                    return .Some(gt + 1u64)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+@derive(Copy)
+struct Span {
+    open: u64,
+    start: u64,
+    close: u64,
+    end: u64,
+}
+
+@derive(Copy)
+struct Frame {
+    slot: bool,
+    has_index: bool,
+    index: u64,
+    begin: u64,
+    start: u64,
+}
+
+@derive(Copy)
+struct AttrResult {
+    after: u64,
+    has_id: bool,
+    id_s: u64,
+    id_e: u64,
+    hidden_empty: bool,
+}
+
+fn parse_attrs(s: [u8], pos: u64, end: u64) -> Option<AttrResult> {
+    let i = pos
+    let has_id = false
+    let id_s: u64 = 0u64
+    let id_e: u64 = 0u64
+    let has_hidden = false
+    let hidden_empty = false
+    loop {
+        while i < end && (is_ascii_space(s[i]) || s[i] == 47u8) {
+            i = i + 1u64
+        }
+        if i >= end {
+            return .None
+        }
+        if s[i] == 62u8 {
+            return .Some(AttrResult {
+                after: i + 1u64,
+                has_id: has_id,
+                id_s: id_s,
+                id_e: id_e,
+                hidden_empty: has_hidden && hidden_empty,
+            })
+        }
+        let k_s = i
+        while i < end && !is_ascii_space(s[i]) && s[i] != 61u8 && s[i] != 47u8 && s[i] != 62u8 {
+            i = i + 1u64
+        }
+        let k_e = i
+        if k_e == k_s {
+            i = i + 1u64
+            continue
+        }
+        while i < end && is_ascii_space(s[i]) { i = i + 1u64 }
+        let v_s = i
+        let v_e = i
+        if i < end && s[i] == 61u8 {
+            i = i + 1u64
+            while i < end && is_ascii_space(s[i]) { i = i + 1u64 }
+            if i >= end {
+                return .None
+            }
+            if s[i] == 34u8 || s[i] == 39u8 {
+                let q = s[i]
+                i = i + 1u64
+                v_s = i
+                let .Some(close_q) = find_byte(s, i, end, q) else { return .None }
+                v_e = close_q
+                i = close_q + 1u64
+            } else {
+                v_s = i
+                while i < end && !is_ascii_space(s[i]) && s[i] != 62u8 {
+                    i = i + 1u64
+                }
+                v_e = i
+            }
+        }
+        if slice_eq_ci(s, k_s, k_e, "id") && !has_id {
+            has_id = true
+            id_s = v_s
+            id_e = v_e
+        } else if slice_eq_ci(s, k_s, k_e, "hidden") && !has_hidden {
+            has_hidden = true
+            hidden_empty = v_s == v_e
+        }
+    }
+}
+
+struct Edit {
+    span: Span,
+    has_src: bool,
+    src: Span,
+}
+
+@derive(Copy)
+struct Range {
+    start: u64,
+    end: u64,
+}
+
+fn find_pair_src(s: [u8], pairs: [Pair], id_s: u64, id_e: u64) -> Option<u64> {
+    for i in 0u64..pairs.len() {
+        let p = pairs[i]
+        if slice_eq_bytes(s, p.src_s, p.src_e, id_s, id_e) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_pair_dst(s: [u8], pairs: [Pair], id_s: u64, id_e: u64) -> Option<u64> {
+    for i in 0u64..pairs.len() {
+        let p = pairs[i]
+        if slice_eq_bytes(s, p.dst_s, p.dst_e, id_s, id_e) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn restore_stream(html: [u8], orig: [u8], pairs: [Pair]) -> Option<Vec<u8>> {
+    let n_pairs = pairs.len()
+    let end = html.len()
+    let seg_has: Vec<bool> = Vec.with_capacity(n_pairs)
+    let segs: Vec<Span> = Vec.with_capacity(n_pairs)
+    let slot_has: Vec<bool> = Vec.with_capacity(n_pairs)
+    let slots: Vec<Span> = Vec.with_capacity(n_pairs)
+    let empty_span = Span { open: 0u64, start: 0u64, close: 0u64, end: 0u64 }
+    for _ in 0u64..n_pairs {
+        seg_has.push(false)
+        segs.push(empty_span)
+        slot_has.push(false)
+        slots.push(empty_span)
+    }
+
+    let stack: Vec<Frame> = []
+    let count_div: u64 = 0u64
+    let count_slot: u64 = 0u64
+    let cursor: u64 = 0u64
+
+    while cursor < end {
+        let .Some(open) = find_byte(html, cursor, end, 60u8) else { break }
+        cursor = open + 1u64
+        if cursor >= end { break }
+        if eq_exact_at(html, cursor, "!--") {
+            let .Some(c_end) = find_exact(html, cursor + 3u64, end, "-->") else { return .None }
+            cursor = c_end + 3u64
+            continue
+        }
+        if html[cursor] == 33u8 || html[cursor] == 63u8 {
+            let .Some(gt) = find_byte(html, cursor, end, 62u8) else { return .None }
+            cursor = gt + 1u64
+            continue
+        }
+        let closing = html[cursor] == 47u8
+        let name_s = if closing { cursor + 1u64 } else { cursor }
+        if name_s >= end || !is_ascii_alpha(html[name_s]) {
+            continue
+        }
+        let name_e = name_s
+        while name_e < end && !is_ascii_space(html[name_e]) && html[name_e] != 47u8 && html[name_e] != 62u8 {
+            name_e = name_e + 1u64
+        }
+        if name_e >= end {
+            return .None
+        }
+        let is_slot = slice_eq_ci(html, name_s, name_e, "template")
+        let is_div = !is_slot && slice_eq_ci(html, name_s, name_e, "div")
+        let relevant = is_slot || is_div
+        if closing {
+            let .Some(gt) = find_byte(html, name_e, end, 62u8) else { return .None }
+            cursor = gt + 1u64
+            let active_count = if is_slot { count_slot } else { count_div }
+            if relevant && active_count > 0u64 {
+                let found_idx: Option<u64> = .None
+                let si = stack.len()
+                while si > 0u64 {
+                    si = si - 1u64
+                    if stack[si].slot == is_slot {
+                        found_idx = .Some(si)
+                        break
+                    }
+                }
+                if found_idx is .Some(fi) {
+                    let matched = stack[fi]
+                    while stack.len() > fi {
+                        let popped = stack.pop() catch { std.NotFound { .. } => break }
+                        if popped.slot {
+                            count_slot = count_slot - 1u64
+                        } else {
+                            count_div = count_div - 1u64
+                        }
+                    }
+                    if matched.has_index {
+                        let sp = Span { open: matched.begin, start: matched.start, close: open, end: cursor }
+                        if is_slot {
+                            slot_has[matched.index] = true
+                            slots[matched.index] = sp
+                        } else {
+                            seg_has[matched.index] = true
+                            segs[matched.index] = sp
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        let .Some(ar) = parse_attrs(html, name_e, end) else { return .None }
+        cursor = ar.after
+        if relevant {
+            if stack.len() == MAX_DEPTH {
+                return .None
+            }
+            let has_idx = false
+            let idx: u64 = 0u64
+            if ar.has_id {
+                if is_slot {
+                    // Compare against html slice using orig pair bytes.
+                    for pi in 0u64..n_pairs {
+                        let p = pairs[pi]
+                        let plen = p.dst_e - p.dst_s
+                        if plen == ar.id_e - ar.id_s {
+                            let eq = for k in 0u64..plen {
+                                if orig[p.dst_s + k] != html[ar.id_s + k] {
+                                    break false
+                                }
+                            } else {
+                                true
+                            }
+                            if eq {
+                                has_idx = true
+                                idx = pi
+                                break
+                            }
+                        }
+                    }
+                } else if ar.hidden_empty {
+                    for pi in 0u64..n_pairs {
+                        let p = pairs[pi]
+                        let plen = p.src_e - p.src_s
+                        if plen == ar.id_e - ar.id_s {
+                            let eq = for k in 0u64..plen {
+                                if orig[p.src_s + k] != html[ar.id_s + k] {
+                                    break false
+                                }
+                            } else {
+                                true
+                            }
+                            if eq {
+                                has_idx = true
+                                idx = pi
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if is_slot { count_slot = count_slot + 1u64 } else { count_div = count_div + 1u64 }
+            stack.push(Frame { slot: is_slot, has_index: has_idx, index: idx, begin: open, start: cursor })
+        } else if slice_eq_ci(html, name_s, name_e, "script")
+            || slice_eq_ci(html, name_s, name_e, "style")
+            || slice_eq_ci(html, name_s, name_e, "textarea")
+            || slice_eq_ci(html, name_s, name_e, "title")
+        {
+            let .Some(next_c) = find_raw_end_any(html, cursor, end, name_s, name_e) else { return .None }
+            cursor = next_c
+        }
+    }
+
+    let edits: Vec<Edit> = []
+    for i in 0u64..n_pairs {
+        let p = pairs[i]
+        let dst_idx: Option<u64> = .None
+        for j in 0u64..n_pairs {
+            let q = pairs[j]
+            if slice_eq_bytes(orig, q.dst_s, q.dst_e, p.dst_s, p.dst_e) {
+                dst_idx = .Some(j)
+                break
+            }
+        }
+        let .Some(di) = dst_idx else { return .None }
+        if seg_has[i] && slot_has[di] {
+            let src = segs[i]
+            let dst = slots[di]
+            if dst.end <= src.open {
+                slot_has[di] = false
+                edits.push(Edit { span: dst, has_src: true, src: src })
+                edits.push(Edit { span: src, has_src: false, src: empty_span })
+            }
+        }
+    }
+    if edits.is_empty() {
+        return .None
+    }
+    // Insertion sort by span.open (edits.len() <= 128).
+    for i in 1u64..edits.len() {
+        let j = i
+        while j > 0u64 && edits[j - 1u64].span.open > edits[j].span.open {
+            let tmp = Edit { span: edits[j - 1u64].span, has_src: edits[j - 1u64].has_src, src: edits[j - 1u64].src }
+            edits[j - 1u64] = Edit { span: edits[j].span, has_src: edits[j].has_src, src: edits[j].src }
+            edits[j] = move tmp
+            j = j - 1u64
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(end)
+    let pending: Vec<Range> = [Range { start: 0u64, end: end }]
+    while !pending.is_empty() {
+        let cur = pending.pop() catch { std.NotFound { .. } => break }
+        let start = cur.start
+        let r_end = cur.end
+        for ei in 0u64..edits.len() {
+            let ed_span = edits[ei].span
+            let ed_has_src = edits[ei].has_src
+            let ed_src = edits[ei].src
+            if ed_span.open < start || ed_span.end > r_end {
+                continue
+            }
+            if ed_span.open > start {
+                out.push_bytes(html[start..ed_span.open])
+            }
+            start = ed_span.end
+            if ed_has_src {
+                edits[ei] = Edit { span: ed_span, has_src: false, src: empty_span }
+                pending.push(Range { start: start, end: r_end })
+                pending.push(Range { start: ed_src.start, end: ed_src.close })
+                start = r_end
+                break
+            }
+        }
+        if start < r_end {
+            out.push_bytes(html[start..r_end])
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+fn process_bytes(html: [u8], prune: bool) -> Option<Vec<u8>> {
+    let len = html.len()
+    let pairs: Vec<Pair> = []
+    let out = std.bytes.Bytes.with_capacity(len)
+    let cursor: u64 = 0u64
+    let copied: u64 = 0u64
+    let begin: u64 = 0u64
+    let active: u8 = 0u8
+    let depth: u64 = 0u64
+    let budget: u64 = if len > (std.u64.MAX / 4u64) { std.u64.MAX } else { len * 4u64 }
+
+    while cursor < len {
+        let .Some(open) = find_byte(html, cursor, len, 60u8) else { break }
+        cursor = open + 1u64
+        if cursor >= len { break }
+        let closing = html[cursor] == 47u8
+        let name_pos = if closing { cursor + 1u64 } else { cursor }
+        let is_comment = !closing && eq_exact_at(html, cursor, "!--")
+        let tag_id: u8 = 0u8
+        if is_comment {
+            cursor = cursor + 3u64
+        } else {
+            tag_id = aux_tag_id(html, name_pos, len)
+            if tag_id == 0u8 {
+                continue
+            }
+            let (st, end_pos, rem_b) = aux_tag_end(html, cursor, len, budget)
+            budget = rem_b
+            if st == 2u8 {
+                return .None
+            }
+            if st == 0u8 {
+                continue
+            }
+            cursor = end_pos
+        }
+        if is_comment || tag_id == 1u8 || tag_id == 2u8 {
+            if closing { continue }
+            let close_s: u64 = 0u64
+            let close_e: u64 = 0u64
+            if tag_id == 1u8 || tag_id == 2u8 {
+                let .Some((cs, ce)) = find_raw_close(html, cursor, len, tag_id) else { return .None }
+                close_s = cs
+                close_e = ce
+            } else {
+                let .Some(cs) = find_exact(html, cursor, len, "-->") else { return .None }
+                close_s = cs
+                close_e = cs + 3u64
+            }
+            if active == 0u8 && !contains_ci(html, open, cursor, "ld+json") {
+                if tag_id == 1u8 && pairs.len() <= MAX_PAIRS {
+                    if parse_stream_call(html, cursor, close_s) is .Some(pair) {
+                        let replaced = for pi in 0u64..pairs.len() {
+                            if slice_eq_bytes(html, pairs[pi].src_s, pairs[pi].src_e, pair.src_s, pair.src_e) {
+                                pairs[pi] = pair
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if !replaced {
+                            pairs.push(pair)
+                        }
+                    }
+                }
+                if prune {
+                    if open > copied {
+                        out.push_bytes(html[copied..open])
+                    }
+                    copied = close_e
+                }
+            }
+            cursor = close_e
+        } else if active == 0u8 {
+            let self_close = cursor >= open + 2u64 && html[cursor - 2u64] == 47u8 && html[cursor - 1u64] == 62u8
+            if !closing && !self_close {
+                active = tag_id
+                depth = 1u64
+                begin = open
+            }
+        } else if tag_id == active {
+            if !closing {
+                depth = depth + 1u64
+                continue
+            }
+            depth = depth - 1u64
+            if depth == 0u64 {
+                if prune && !keep_section(tag_id, html, begin, cursor) {
+                    if begin > copied {
+                        out.push_bytes(html[copied..begin])
+                    }
+                    out.push_byte(32u8)
+                    copied = cursor
+                }
+                active = 0u8
+            }
+        }
+    }
+    if active != 0u8 {
+        return .None
+    }
+    if len > copied {
+        out.push_bytes(html[copied..len])
+    }
+    let out_vec = std.bytes.Bytes.into_vec(move out)
+    if !pairs.is_empty() && pairs.len() <= MAX_PAIRS {
+        if restore_stream(out_vec.view_of(), html, pairs.view_of()) is .Some(restored) {
+            return .Some(move restored)
+        }
+    }
+    .Some(move out_vec)
+}
+
+/// Remove complete auxiliary sections and replay explicit React helper calls.
+/// On an unfinished section, returns the entire input unchanged.
+pub fn trim_page(html: str) -> str {
+    let bytes = std.bytes.of_str(html)
+    let .Some(out) = process_bytes(bytes.view_of(), true) else { return html.clone() }
+    try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => html.clone() }
+}
+
+/// Replay React $RC/$RS calls without stripping auxiliary sections or scripts.
+pub fn replay_stream(html: str) -> str {
+    let bytes = std.bytes.of_str(html)
+    let .Some(out) = process_bytes(bytes.view_of(), false) else { return html.clone() }
+    try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => html.clone() }
+}

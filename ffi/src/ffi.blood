@@ -1,0 +1,33 @@
+namespace be_ffi;
+
+@export("be_version_len")
+pub fn be_version_len() -> u32 {
+    core.version().len().to_u32()
+}
+
+/// Trim auxiliary sections and replay React $RC/$RS streams into `out`.
+/// Returns bytes written on success, -1 on invalid UTF-8, -2 if `out` is too small.
+@export("be_trim_page")
+pub fn be_trim_page(html: [u8], mut out: [u8]) -> i32 {
+    let s = try { std.text.from_utf8_slice(html)? } catch { std.Malformed { .. } => return -1i32 }
+    let trimmed = core.trim_page(s)
+    let n = trimmed.len()
+    if n > out.len() {
+        return -2i32
+    }
+    for i in 0u64..n {
+        out[i] = trimmed.byte(i)
+    }
+    n.to_i32()
+}
+
+/// Score one forest head (0..10) from a raw checkpoint bundle against a feature row.
+/// Returns probability in [0, 1], or -1.0 on invalid checkpoint/input.
+@export("be_score_head")
+pub fn be_score_head(weights: [u8], head_idx: u32, row: [f32]) -> f32 {
+    try {
+        core.score_bundle_head(weights, head_idx.to_u64(), row)?
+    } catch {
+        core.ExtractError.InvalidCheckpoint | core.ExtractError.InvalidInput => -1.0f32,
+    }
+}

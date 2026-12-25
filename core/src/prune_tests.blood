@@ -1,0 +1,76 @@
+namespace core;
+
+test "sections and raw text" {
+    let s = "é<!-- <nav> --><NAV x='>'><nav>n</nav><script></nav></script></NAV>界<style>abc</style><svg/><aside>x</aside>"
+    assert trim_page(s) == "é 界<svg/> "
+    let keep1 = "<form><main-x></main-x></form>"
+    let keep2 = "<aside><ARTICLE/></aside>"
+    let keep3 = "<footer>ByLine<script>x</script></footer>"
+    let keep4 = "<script type='application/LD+JSON'>{}</script>"
+    assert trim_page(keep1) == keep1
+    assert trim_page(keep2) == keep2
+    assert trim_page(keep3) == keep3
+    assert trim_page(keep4) == keep4
+    assert trim_page("<footer><mainland/></footer>") == " "
+}
+
+test "mixed case raw tags and hidden state forms" {
+    let data = r#"<script type="application/ld+json">{"name":"Water"}</SCRIPT>"#
+    let html = r#"<SCRIPT>head()</Script ><script type="application/ld+json">{"name":"Water"}</SCRIPT><Style>x{}</STYLE><p>Body</p><style>y{}</style><script>tail()</script>"#
+    let exp = data
+    exp.push("<p>Body</p>")
+    assert trim_page(html) == exp
+    assert trim_page("<script>unfinished") == "<script>unfinished"
+
+    let form = r#"<form><input type="hidden" name="view"><p>Story text</p></form>"#
+    let search = r#"<form><p>Search the archive</p><input name="q"></form>"#
+    let bad_type = r#"<form><p>Search</p><input type="hidden-foo"></form>"#
+    let combined = form.clone()
+    combined.push(search)
+    combined.push(bad_type)
+    let want = form.clone()
+    want.push("  ")
+    assert trim_page(combined) == want
+}
+
+test "rollback all edits on incomplete region" {
+    let slot = "<template id='B:x'></template>"
+    let src = "<div hidden id=S:x>文🌿</div>"
+    let call_s = r#"<script>$RC("B:x","S:x")</script>"#
+    let tails: Vec<str> = ["<!--", "<style>", "<script>unfinished", "<nav><nav/></nav>"]
+    for i in 0u64..tails.len() {
+        let s = "${slot}${src}${call_s}<aside>noise</aside>${tails[i]}"
+        assert trim_page(s) == s
+    }
+}
+
+test "replay only explicit forward calls and nested splices" {
+    let slot = "<template id='B:x'></template>"
+    let src = "<div hidden id=S:x>文🌿</div>"
+    let call_s = r#"<script>$RC("B:x","S:x")</script>"#
+    assert trim_page("λ${slot}☃${src}${call_s}") == "λ文🌿☃"
+    assert replay_stream("λ${slot}☃${src}${call_s}") == "λ文🌿☃${call_s}"
+
+    let nested = r#"<template id='B:x'></template>Z<DIV HIDDEN="" ID='S:x'>A<template id=P:y></template>B</DIV><div hidden id=S:y>C</div><script>$RC("B:x","S:x")</script><script>$RS("S:y","P:y")</script>"#
+    assert trim_page(nested) == "ACBZ"
+}
+
+test "adversarial malformed html never traps" {
+    let inputs: Vec<str> = [
+        "",
+        "<",
+        "</",
+        "<script",
+        "<div hidden id=S:0><template id=B:0",
+        "<form><input type=\"",
+        "<nav><nav><nav></nav>",
+        "é界🌿<template id=\"B:0\"></template><div hidden id=\"S:0\">ok</div><script>$$RC(\"B:0\",\"S:0\")</script>",
+    ]
+    for i in 0u64..inputs.len() {
+        let trimmed = trim_page(inputs[i])
+        let replayed = replay_stream(inputs[i])
+        assert trimmed.len() <= inputs[i].len() + 16u64
+        assert replayed.len() <= inputs[i].len() + 16u64
+    }
+    assert trim_page("").is_empty()
+}

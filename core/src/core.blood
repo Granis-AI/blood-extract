@@ -1,0 +1,11 @@
+namespace core;
+
+@derive(Copy, Eq)
+pub enum ExtractError {
+    InvalidCheckpoint,
+    InvalidInput,
+}
+
+pub fn version() -> str {
+    "0.1.0"
+}
