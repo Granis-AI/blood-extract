@@ -1,0 +1,237 @@
+namespace core;
+
+// Bounded relaxed JSON-LD parser. Accepts trailing commas and literal control
+// characters inside strings. Never traps on arbitrary malformed input.
+
+pub enum JsonVal {
+    Null,
+    Obj(Vec<(str, JsonVal)>),
+    Arr(Vec<JsonVal>),
+    Text(str),
+    Scalar(str),
+}
+
+pub fn JsonVal.get(v: JsonVal, key: str) -> Option<view JsonVal> {
+    if v is .Obj(fields) {
+        let i = fields.len()
+        while i > 0u64 {
+            i = i - 1u64
+            if fields[i].0 == key {
+                return .Some(fields[i].1)
+            }
+        }
+    }
+    .None
+}
+
+pub fn JsonVal.get_text(v: JsonVal, key: str) -> str {
+    match v.get(key) {
+        .Some(inner) => inner.as_text(),
+        .None => "",
+    }
+}
+
+pub fn JsonVal.as_text(v: JsonVal) -> str {
+    match v {
+        .Text(s) => s.clone(),
+        .Arr(items) => if items.is_empty() { "" } else { items[0].as_text() },
+        .Null | .Obj(_) | .Scalar(_) => "",
+    }
+}
+
+pub fn JsonVal.is_arr(v: JsonVal) -> bool {
+    v is .Arr(_)
+}
+
+pub fn JsonVal.is_obj(v: JsonVal) -> bool {
+    v is .Obj(_)
+}
+
+pub fn JsonVal.arr_len(v: JsonVal) -> u64 {
+    match v {
+        .Arr(items) => items.len(),
+        .Null | .Obj(_) | .Text(_) | .Scalar(_) => 0u64,
+    }
+}
+
+struct JsonParser {
+    bytes: Vec<u8>,
+    pos: u64,
+}
+
+fn JsonParser.skip_ws(mut p: JsonParser) {
+    let n = p.bytes.len()
+    while p.pos < n {
+        let (c, step) = decode_utf8_at(p.bytes.view_of(), p.pos)
+        if step == 0u64 || !is_unicode_space(c) {
+            break
+        }
+        p.pos = p.pos + step
+    }
+}
+
+fn JsonParser.take_byte(mut p: JsonParser, b: u8) -> bool {
+    p.skip_ws()
+    if p.pos < p.bytes.len() && p.bytes[p.pos] == b {
+        p.pos = p.pos + 1u64
+        return true
+    }
+    false
+}
+
+fn hex_digit(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u32()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u32()) }
+    .None
+}
+
+fn JsonParser.read_hex4(mut p: JsonParser) -> Option<u32> {
+    if p.pos + 4u64 > p.bytes.len() {
+        return .None
+    }
+    let v: u32 = 0u32
+    for i in 0u64..4u64 {
+        let .Some(d) = hex_digit(p.bytes[p.pos + i]) else { return .None }
+        v = (v << 4u32) | d
+    }
+    p.pos = p.pos + 4u64
+    .Some(v)
+}
+
+fn JsonParser.read_string(mut p: JsonParser) -> Option<str> {
+    if !p.take_byte(34u8) {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    let n = p.bytes.len()
+    while p.pos < n {
+        let b = p.bytes[p.pos]
+        if b == 34u8 {
+            p.pos = p.pos + 1u64
+            let s = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
+            return .Some(move s)
+        }
+        if b == 92u8 {
+            p.pos = p.pos + 1u64
+            if p.pos >= n { return .None }
+            let esc = p.bytes[p.pos]
+            p.pos = p.pos + 1u64
+            if esc == 110u8 { out.push_byte(10u8) }
+            else if esc == 114u8 { out.push_byte(13u8) }
+            else if esc == 116u8 { out.push_byte(9u8) }
+            else if esc == 98u8 { out.push_byte(8u8) }
+            else if esc == 102u8 { out.push_byte(12u8) }
+            else if esc == 34u8 || esc == 47u8 || esc == 92u8 { out.push_byte(esc) }
+            else if esc == 117u8 {
+                let .Some(v) = p.read_hex4() else { return .None }
+                let code = v
+                if code >= 0xD800u32 && code <= 0xDBFFu32 {
+                    if p.pos + 2u64 > n || p.bytes[p.pos] != 92u8 || p.bytes[p.pos + 1u64] != 117u8 {
+                        return .None
+                    }
+                    p.pos = p.pos + 2u64
+                    let .Some(low) = p.read_hex4() else { return .None }
+                    if low < 0xDC00u32 || low > 0xDFFFu32 {
+                        return .None
+                    }
+                    code = 65536u32 + (code - 0xD800u32) * 1024u32 + (low - 0xDC00u32)
+                }
+                if !is_valid_scalar(code) {
+                    return .None
+                }
+                push_utf8_scalar(mut out, code)
+            } else {
+                return .None
+            }
+        } else {
+            out.push_byte(b)
+            p.pos = p.pos + 1u64
+        }
+    }
+    .None
+}
+
+fn JsonParser.read_value(mut p: JsonParser, depth: u64) -> Option<JsonVal> {
+    if depth > 64u64 {
+        return .None
+    }
+    p.skip_ws()
+    if p.pos >= p.bytes.len() {
+        return .None
+    }
+    let ch = p.bytes[p.pos]
+    if ch == 123u8 {
+        // '{'
+        p.pos = p.pos + 1u64
+        let fields: Vec<(str, JsonVal)> = []
+        while !p.take_byte(125u8) {
+            let .Some(k) = p.read_string() else { return .None }
+            if !p.take_byte(58u8) { return .None }
+            let .Some(v) = p.read_value(depth + 1u64) else { return .None }
+            fields.push((move k, move v))
+            if !p.take_byte(44u8) {
+                if !p.take_byte(125u8) { return .None }
+                break
+            }
+        }
+        return .Some(JsonVal.Obj(move fields))
+    }
+    if ch == 91u8 {
+        // '['
+        p.pos = p.pos + 1u64
+        let items: Vec<JsonVal> = []
+        while !p.take_byte(93u8) {
+            let .Some(v) = p.read_value(depth + 1u64) else { return .None }
+            items.push(move v)
+            if !p.take_byte(44u8) {
+                if !p.take_byte(93u8) { return .None }
+                break
+            }
+        }
+        return .Some(JsonVal.Arr(move items))
+    }
+    if ch == 34u8 {
+        let .Some(s) = p.read_string() else { return .None }
+        return .Some(JsonVal.Text(move s))
+    }
+    let start = p.pos
+    let n = p.bytes.len()
+    while p.pos < n {
+        let (c, step) = decode_utf8_at(p.bytes.view_of(), p.pos)
+        if step == 0u64 || is_unicode_space(c) || c == 44u32 || c == 93u32 || c == 125u32 {
+            break
+        }
+        p.pos = p.pos + step
+    }
+    if p.pos == start {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(p.pos - start)
+    out.push_bytes(p.bytes.view_of()[start..p.pos])
+    let tok = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
+    if tok == "true" || tok == "false" || tok == "null" {
+        return .Some(JsonVal.Scalar(move tok))
+    }
+    let num_ok = try {
+        let _ = std.num.parse_f64(tok)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    if num_ok {
+        return .Some(JsonVal.Scalar(move tok))
+    }
+    .None
+}
+
+pub fn parse_json_relaxed(s: str) -> Option<JsonVal> {
+    let bytes = std.bytes.of_str(s)
+    let p = JsonParser { bytes: move bytes, pos: 0u64 }
+    let .Some(v) = p.read_value(0u64) else { return .None }
+    p.skip_ws()
+    if p.pos != p.bytes.len() {
+        return .None
+    }
+    .Some(move v)
+}

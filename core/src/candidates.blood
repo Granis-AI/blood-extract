@@ -1,0 +1,548 @@
+namespace core;
+
+// Author sightings in DOM order, merged by normalized key before ranking.
+// Exact port of WebSift candidates.rs.
+
+pub struct AuthorCandidate {
+    name: str,
+    blocks: Vec<u64>,
+    row: Vec<f32>,
+}
+
+fn cand_bit(v: bool) -> f32 { if v { 1.0f32 } else { 0.0f32 } }
+
+fn cand_tokens(s: str) -> Vec<str> {
+    let low = to_lower_unicode(s)
+    let bytes = std.bytes.of_str(low)
+    let bv = bytes.view_of()
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let in_tok = false
+    let i: u64 = 0u64
+    while i < bv.len() {
+        let (c, step) = decode_utf8_at(bv, i)
+        if step == 0u64 { break }
+        if is_unicode_alnum(c) {
+            if !in_tok { start = i; in_tok = true }
+        } else if in_tok {
+            let buf = std.bytes.Bytes.with_capacity(i - start)
+            buf.push_bytes(bv[start..i])
+            let tok = buf.into_str_lossy()
+            if !tok.is_empty() { out.push(move tok) }
+            in_tok = false
+        }
+        i = i + step
+    }
+    if in_tok {
+        let buf = std.bytes.Bytes.with_capacity(bv.len() - start)
+        buf.push_bytes(bv[start..bv.len()])
+        let tok = buf.into_str_lossy()
+        if !tok.is_empty() { out.push(move tok) }
+    }
+    out
+}
+
+fn cand_sim(a: str, b: str) -> f32 {
+    let words = cand_tokens(a)
+    let other = cand_tokens(b)
+    let n = words.len() + other.len()
+    let den: u64 = if n > 1u64 { n } else { 1u64 }
+    let hits: u64 = 0u64
+    for oi in 0u64..other.len() {
+        let ow = other[oi]
+        for wi in 0u64..words.len() {
+            if words[wi] == ow {
+                hits = hits + 1u64
+                words[wi] = "\x00"
+                break
+            }
+        }
+    }
+    (2u64 * hits).to_f32() / den.to_f32()
+}
+
+fn make_zero_f32(n: u64) -> Vec<f32> {
+    let r: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0u64..n { r.push(0.0f32) }
+    r
+}
+
+fn cand_strong(r: [f32]) -> bool {
+    r[2] > 0.0f32 || r[3] > 0.0f32 || r[4] > 0.0f32 || r[5] > 0.0f32
+        || r[7] > 0.0f32 || r[10] > 0.0f32 || r[46] > 0.0f32
+}
+
+fn cand_signals(d: [DomNode], start_id: u64, raw: str) -> Vec<f32> {
+    let r = make_zero_f32(80u64)
+    let ctx = d[start_id].ctx
+    r[0] = 1.0f32
+    r[29] = cand_bit(ctx.in_article)
+    r[31] = cand_bit(ctx.in_header)
+    r[32] = cand_bit(ctx.in_footer)
+    r[34] = cand_bit(ctx.in_nav)
+    r[35] = cand_bit(has_chrome_flag(ctx, "related") || has_chrome_flag(ctx, "recommend"))
+    r[36] = cand_bit(has_chrome_flag(ctx, "comment"))
+    r[38] = cand_bit(ctx.is_hidden)
+    let cur = start_id
+    for depth in 0u64..6u64 {
+        let n = d[cur]
+        if n.tag == "body" || n.tag == "html" || n.tag == "#document" { break }
+        if n.tag == "a" {
+            let h = std.text.ascii_lower_str(n.attr("href"))
+            r[9] = 1.0f32
+            r[7] = cand_bit(h.contains("/author/") || h.contains("/authors/") || h.contains("/profile/")
+                || h.contains("/people/") || h.contains("/user/") || h.contains("/@"))
+            r[8] = cand_bit(h.contains("linkedin.com/in/") || h.contains("twitter.com/")
+                || h.contains("x.com/") || h.contains("github.com/"))
+            r[66] = cand_bit(h.contains("/category/") || h.contains("/tag/"))
+        } else if n.tag == "address" || n.tag == "dl" {
+            r[10] = 1.0f32
+        } else if n.tag == "button" {
+            r[11] = 1.0f32
+        } else if is_heading_tag(n.tag) {
+            r[12] = 1.0f32
+        } else if n.tag == "main" {
+            r[30] = 1.0f32
+        } else if n.tag == "aside" {
+            r[33] = 1.0f32
+        }
+        if depth < 4u64 && !n.attrs.is_empty() {
+            let blob = std.text.ascii_lower_str("${n.attr("class")} ${n.attr("id")} ${n.attr("aria-label")} ${n.attr("data-testid")}")
+            let rel_ws = split_ws_unicode(n.attr("rel"))
+            let rel_auth = for ri in 0u64..rel_ws.len() {
+                if std.text.ascii_lower_str(rel_ws[ri]) == "author" { break true }
+            } else {
+                false
+            }
+            if rel_auth { r[2] = 1.0f32 }
+            let ip = std.text.ascii_lower_str(n.attr("itemprop"))
+            if ip.contains("author") || ip.contains("creator") { r[3] = 1.0f32 }
+            if blob.contains("author") || blob.contains("writer") || blob.contains("contributor") { r[4] = 1.0f32 }
+            if blob.contains("byline") || blob.contains("by-line") || blob.contains("by_line") { r[5] = 1.0f32 }
+            if blob.contains("meta") || blob.contains("credit") || blob.contains("post-info") { r[6] = 1.0f32 }
+            if blob.contains("avatar") || blob.contains("bio") { r[13] = 1.0f32 }
+        }
+        cur = n.parent
+    }
+    let low = to_lower_unicode(trim_js(raw))
+    r[46] = cand_bit(low.starts_with("by ") || low.starts_with("written by ") || low.starts_with("posted by ")
+        || low.starts_with("par ") || low.starts_with("por ") || low.starts_with("von ")
+        || low.starts_with("di ") || low.starts_with("door ") || low.starts_with("author:"))
+    r[47] = cand_bit(low.contains(", editor") || low.contains(", reporter") || low.contains(", writer") || low.contains(", journalist"))
+    r[48] = cand_bit(has_ascii_digit(low) && normalize_date(raw) is .Some(_))
+    r[49] = cand_bit(low.contains("min read") || low.contains("minute read"))
+    r[50] = cand_bit(low.contains("@"))
+    r[51] = cand_bit(low.contains("reviewed by") || low.contains("edited by") || low.contains("photo by") || low.contains("translated by"))
+    r[63] = cand_bit(r[51] > 0.0f32 && r[46] == 0.0f32)
+    r[67] = cand_bit(low.contains("author:") || low.contains("authors:") || low.contains("written by"))
+    r
+}
+
+fn split_on_behalf(s: str) -> str {
+    let opt: Option<u64> = try { .Some(s.find(" on behalf of ")?) } catch { std.NotFound { .. } => .None }
+    if opt is .Some(pos) {
+        let b = std.bytes.of_str(s)
+        let out = std.bytes.Bytes.with_capacity(pos)
+        out.push_bytes(b.view_of()[0u64..pos])
+        return try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+    }
+    s.clone()
+}
+
+fn add_candidate(
+    mut entries: Vec<(str, AuthorCandidate)>,
+    mut index: std.Map<str, u64>,
+    raw: str,
+    has_blk: bool,
+    blk_i: u64,
+    flags: [f32],
+    group: u64,
+) {
+    if raw.is_empty() || raw.len() > 3200u64 || raw.contains("://") { return }
+    let names = parse_authors(split_on_behalf(raw))
+    let count: u64 = if group > names.len() { group } else { names.len() }
+    for ni in 0u64..names.len() {
+        let name = names[ni]
+        let key = author_key(name)
+        let ulen = utf16_len(name)
+        if key.is_empty() || ulen < 2u64 || ulen > 85u64 || count_ws_words(name) > 9u64 || !has_any_alpha(name) {
+            continue
+        }
+        let existing = index.lookup_str(key)
+        if existing is .None && entries.len() >= 256u64 && flags[0] > 0.0f32 {
+            continue
+        }
+        let pos: u64 = match existing {
+            .Some(idx) => idx,
+            .None => {
+                let p = entries.len()
+                let _ = index.put(key.clone(), p)
+                entries.push((move key, AuthorCandidate { name: name.clone(), blocks: [], row: make_zero_f32(80u64) }))
+                p
+            }
+        }
+        if has_blk {
+            let blks = entries[pos].1.blocks.view_of()
+            if blks.is_empty() || blks[blks.len() - 1u64] != blk_i {
+                entries[pos].1.blocks.push(blk_i)
+            }
+        }
+        let prev_vis = entries[pos].1.row[0] > 0.0f32
+        let cur_vis = flags[0] > 0.0f32
+        let prev_hid = entries[pos].1.row[38]
+        let new_hid: f32 = if prev_vis && cur_vis {
+            if prev_hid < flags[38] { prev_hid } else { flags[38] }
+        } else {
+            if prev_hid > flags[38] { prev_hid } else { flags[38] }
+        }
+        for k in 0u64..80u64 {
+            if flags[k] > entries[pos].1.row[k] {
+                entries[pos].1.row[k] = flags[k]
+            }
+        }
+        entries[pos].1.row[38] = new_hid
+        entries[pos].1.row[1] = entries[pos].1.row[1] + flags[0]
+        let cf = count.to_f32()
+        if cf > entries[pos].1.row[60] {
+            entries[pos].1.row[60] = cf
+        }
+    }
+}
+
+fn cand_has_meta_flags(r: [f32]) -> bool {
+    for k in 14u64..23u64 {
+        if r[k] != 0.0f32 { return true }
+    }
+    false
+}
+
+fn cand_first_blk(c: AuthorCandidate) -> u64 {
+    if c.blocks.is_empty() { 0xFFFFFFFFFFFFFFFFu64 } else { c.blocks[0] }
+}
+
+fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+fn ends_sentence_q(s: str) -> bool {
+    if s.is_empty() { return false }
+    let lb = s.byte(s.len() - 1u64)
+    lb == 46u8 || lb == 63u8 || lb == 33u8
+}
+
+fn all_words_start_upper(s: str) -> bool {
+    let ws = split_ws_unicode(s)
+    for i in 0u64..ws.len() {
+        let .Some(fc) = first_scalar_of(ws[i]) else { return false }
+        if !is_unicode_upper(fc) { return false }
+    }
+    true
+}
+
+fn is_byline_prefix_label(lbl: str) -> bool {
+    let t = to_lower_unicode(trim_end_char(lbl, 58u8))
+    // Strip trailing fullwidth colon U+FF1A if present.
+    if t.ends_with("：") {
+        let tb = std.bytes.of_str(t)
+        let out = std.bytes.Bytes.with_capacity(tb.len() - 3u64)
+        out.push_bytes(tb.view_of()[0u64..(tb.len() - 3u64)])
+        t = try { out.to_str()? } catch { std.Malformed { .. } => t }
+    }
+    t == "by" || t == "par" || t == "von" || t == "por" || t == "di" || t == "door"
+        || t == "投稿" || t == "작성" || t == "作者" || t == "بقلم"
+}
+
+pub fn collect_candidates(doc: Document, x: FeatureInput, title: str) -> Vec<AuthorCandidate> {
+    let d = doc.nodes.view_of()
+    let entries: Vec<(str, AuthorCandidate)> = []
+    let index: std.Map<str, u64> = std.Map.new()
+    for i in 0u64..x.blocks.len() {
+        let b = x.blocks[i]
+        if b.context.in_nav || b.tag == "pre" || b.text.len() > 3200u64 { continue }
+        let id = x.ids[i]
+        let explicit = false
+        let end_j = if id + 256u64 < d[id].end { id + 256u64 } else { d[id].end }
+        for j in id..end_j {
+            let n = d[j]
+            if n.skip || n.code || (n.attrs.is_empty() && n.tag != "address" && n.tag != "button" && n.tag != "dd") {
+                continue
+            }
+            if n.end - j > 256u64 { continue }
+            let f = cand_signals(d, j, "")
+            if !cand_strong(f.view_of()) && f[6] + f[8] + f[11] == 0.0f32 { continue }
+            let raw = spaced_node(d, j)
+            if raw.is_empty() || utf16_len(raw) > 800u64 { continue }
+            let r = cand_signals(d, j, raw)
+            if cand_strong(r.view_of()) { explicit = true }
+            let credit = raw.clone()
+            let sp_opt: Option<u64> = try { .Some(raw.find(" ")?) } catch { std.NotFound { .. } => .None }
+            if sp_opt is .Some(sp) {
+                let rb = std.bytes.of_str(raw)
+                let rv = rb.view_of()
+                let lb = std.bytes.Bytes.with_capacity(sp)
+                lb.push_bytes(rv[0u64..sp])
+                let nb = std.bytes.Bytes.with_capacity(rv.len() - sp - 1u64)
+                nb.push_bytes(rv[(sp + 1u64)..rv.len()])
+                let lbl = lb.into_str_lossy()
+                let nm = nb.into_str_lossy()
+                if is_byline_prefix_label(lbl) {
+                    let kids = n.children.view_of()
+                    for ki in 0u64..kids.len() {
+                        let cid = kids[ki]
+                        if std.text.ascii_lower_str(d[cid].attr("rel")) == "author" && spaced_node(d, cid) == nm {
+                            credit = move nm
+                            break
+                        }
+                    }
+                }
+            }
+            add_candidate(mut entries, mut index, credit, true, i, r.view_of(), 1u64)
+        }
+        if explicit || (x.has_heading && x.heading == i) || x.cards[i] { continue }
+        let r = cand_signals(d, id, b.text)
+        let near_h = x.has_heading && abs_diff_u64(i, x.heading) <= 5u64
+        if cand_strong(r.view_of())
+            || (b.word_count <= 5u64 && near_h && !ends_sentence_q(b.text)
+                && !has_ascii_digit(b.text) && all_words_start_upper(b.text))
+        {
+            add_candidate(mut entries, mut index, b.text, true, i, r.view_of(), 1u64)
+        }
+    }
+    for ai in 0u64..x.meta.articles.len() {
+        let a = x.meta.articles[ai]
+        for ci in 0u64..a.credits.len() {
+            let c = a.credits[ci]
+            let r = make_zero_f32(80u64)
+            r[14] = cand_bit(a.head)
+            r[15] = cand_bit(!a.head)
+            r[16] = cand_bit(c.person)
+            r[17] = cand_bit(c.org)
+            r[18] = cand_bit(c.url)
+            r[19] = cand_bit(x.meta.articles.len() == 1u64 || cand_sim(a.headline, title) >= 0.5f32
+                || (!a.url.is_empty() && a.url == x.meta.canonical))
+            r[23] = r[14]
+            r[52] = r[17]
+            add_candidate(mut entries, mut index, c.name, false, 0u64, r.view_of(), a.credits.len())
+        }
+    }
+    let head = true
+    let meta_attrs: Vec<str> = ["name", "property", "itemprop"]
+    for ni in 0u64..d.len() {
+        let n = d[ni]
+        if n.tag == "body" { head = false }
+        if n.tag != "meta" { continue }
+        let r = make_zero_f32(80u64)
+        for mi in 0u64..meta_attrs.len() {
+            let k = std.text.ascii_lower_str(n.attr(meta_attrs[mi]))
+            if k == "author" || k == "authors" || k == "dc.creator" || k == "dcterms.creator"
+                || k == "parsely-author" || k == "sailthru.author" || k == "citation_author" || k == "creator"
+            {
+                r[20] = 1.0f32
+            } else if k == "article:author" {
+                r[21] = 1.0f32
+            } else {
+                continue
+            }
+            r[23] = cand_bit(head)
+            add_candidate(mut entries, mut index, n.attr("content"), false, 0u64, r.view_of(), 1u64)
+            break
+        }
+    }
+    // BTreeMap parity: sort by key lexicographically first.
+    entries.sort_by(|a, b| {
+        if a.0 < b.0 { std.Ordering.Less }
+        else if a.0 > b.0 { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let list: Vec<AuthorCandidate> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        let cand = entries[i].1.clone()
+        cand.blocks.sort()
+        // dedup
+        let dedup: Vec<u64> = []
+        for bi in 0u64..cand.blocks.len() {
+            if dedup.is_empty() || dedup[dedup.len() - 1u64] != cand.blocks[bi] {
+                dedup.push(cand.blocks[bi])
+            }
+        }
+        cand.blocks = move dedup
+        list.push(move cand)
+    }
+    list.sort_by(|a, b| {
+        let ap = !cand_strong(a.row.view_of()) && !cand_has_meta_flags(a.row.view_of())
+        let bp = !cand_strong(b.row.view_of()) && !cand_has_meta_flags(b.row.view_of())
+        if ap != bp {
+            return if !ap { std.Ordering.Less } else { std.Ordering.Greater }
+        }
+        let af = cand_first_blk(a)
+        let bf = cand_first_blk(b)
+        if af < bf { std.Ordering.Less }
+        else if af > bf { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    if list.len() > 64u64 {
+        let trunc: Vec<AuthorCandidate> = Vec.with_capacity(64u64)
+        for i in 0u64..64u64 { trunc.push(list[i].clone()) }
+        list = move trunc
+    }
+    list.sort_by(|a, b| {
+        let af = cand_first_blk(a)
+        let bf = cand_first_blk(b)
+        if af < bf { std.Ordering.Less }
+        else if af > bf { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    if list.is_empty() { return list }
+
+    let has_valid = false
+    let marked: Vec<bool> = Vec.with_capacity(x.blocks.len())
+    for _ in 0u64..x.blocks.len() { marked.push(false) }
+    for i in 0u64..list.len() {
+        let r = list[i].row.view_of()
+        let valid = cand_strong(r) && r[38] + r[34] + r[35] == 0.0f32
+        if valid {
+            has_valid = true
+            for bi in 0u64..list[i].blocks.len() {
+                marked[list[i].blocks[bi]] = true
+            }
+        }
+    }
+    let date_blocks: Vec<u64> = []
+    for i in 0u64..x.blocks.len() {
+        let b = x.blocks[i]
+        if b.text.len() <= 300u64 && has_ascii_digit(b.text) && normalize_date(b.text) is .Some(_) {
+            date_blocks.push(i)
+        }
+    }
+    let names_low: Vec<str> = Vec.with_capacity(list.len())
+    for i in 0u64..list.len() {
+        names_low.push(to_lower_unicode(list[i].name))
+    }
+    let blk_denom: f32 = (if x.blocks.len() > 1u64 { x.blocks.len() - 1u64 } else { 1u64 }).to_f32()
+    for i in 0u64..list.len() {
+        let low = names_low[i]
+        let words = split_ws_unicode(list[i].name)
+        let wc = words.len()
+        let vis = list[i].row[0] > 0.0f32
+        list[i].row[1] = std.f64.log1p(list[i].row[1].to_f64()).to_f32()
+        list[i].row[24] = cand_bit(vis && cand_has_meta_flags(list[i].row.view_of()))
+        list[i].row[25] = cand_bit(has_valid)
+        list[i].row[26] = cand_bit(!vis && has_valid)
+        list[i].row[28] = cand_sim(list[i].name, title)
+        list[i].row[39] = 1.0f32
+        list[i].row[40] = 1.0f32
+        list[i].row[42] = 1.0f32
+        list[i].row[62] = 1.0f32
+        for bi in 0u64..list[i].blocks.len() {
+            let idx = list[i].blocks[bi]
+            if x.cards[idx] { list[i].row[37] = 1.0f32 }
+            if marked[idx] { list[i].row[65] = 1.0f32 }
+            let frac = idx.to_f32() / blk_denom
+            if frac < list[i].row[39] { list[i].row[39] = frac }
+            if x.has_heading {
+                let hd = abs_diff_u64(idx, x.heading).to_f32() / 50.0f32
+                if hd < list[i].row[40] { list[i].row[40] = hd }
+                if idx < x.heading { list[i].row[41] = 1.0f32 }
+            }
+            for di in 0u64..date_blocks.len() {
+                let dd = abs_diff_u64(idx, date_blocks[di]).to_f32() / 30.0f32
+                if dd < list[i].row[42] { list[i].row[42] = dd }
+            }
+            if x.has_prose {
+                if idx <= x.prose_start { list[i].row[43] = 1.0f32 }
+                if idx >= x.prose_end { list[i].row[44] = 1.0f32 }
+                if idx + 2u64 >= x.prose_end && idx <= x.prose_end + 18u64 { list[i].row[45] = 1.0f32 }
+                let delta = (idx.to_f32() - x.prose_start.to_f32()) / 30.0f32
+                if std.f32.abs(delta) < std.f32.abs(list[i].row[62]) {
+                    list[i].row[62] = delta
+                }
+            }
+        }
+        let is_org_name = low.contains(" news") || low.contains(" media") || low.contains(" team")
+            || low.contains(" staff") || low.contains(" agency") || low.contains(" press")
+            || low.contains(" editorial") || low.contains(" inc.")
+        if is_org_name { list[i].row[52] = 1.0f32 }
+        let wc_cap: u64 = if wc < 8u64 { wc } else { 8u64 }
+        list[i].row[53] = wc_cap.to_f32() / 8.0f32
+        let ulen = utf16_len(list[i].name)
+        let ulen_cap: u64 = if ulen < 60u64 { ulen } else { 60u64 }
+        list[i].row[54] = ulen_cap.to_f32() / 60.0f32
+        list[i].row[55] = cand_bit(wc >= 2u64 && wc <= 3u64)
+        list[i].row[56] = cand_bit(wc == 1u64)
+        let all_cap = for wi in 0u64..words.len() {
+            let w = words[wi]
+            if w == "de" || w == "del" || w == "van" || w == "von" || w == "la" || w == "da" {
+                continue
+            }
+            let .Some(fc) = first_scalar_of(w) else { break false }
+            if !is_unicode_upper(fc) { break false }
+            let wb = std.bytes.of_str(w)
+            let wv = wb.view_of()
+            let char_n: u64 = 0u64
+            let has_low = false
+            let wp: u64 = 0u64
+            while wp < wv.len() {
+                let (ch, st) = decode_utf8_at(wv, wp)
+                if st == 0u64 { break }
+                char_n = char_n + 1u64
+                if is_unicode_lower(ch) { has_low = true }
+                wp = wp + st
+            }
+            if char_n > 2u64 && !has_low { break false }
+        } else {
+            true
+        }
+        list[i].row[57] = cand_bit(all_cap)
+        list[i].row[58] = cand_bit(has_ascii_digit(list[i].name))
+        let has_non_ascii_alpha = false
+        let nb = std.bytes.of_str(list[i].name)
+        let nv = nb.view_of()
+        let np: u64 = 0u64
+        while np < nv.len() {
+            let (ch, st) = decode_utf8_at(nv, np)
+            if st == 0u64 { break }
+            if ch >= 128u32 && is_unicode_alpha(ch) { has_non_ascii_alpha = true; break }
+            np = np + st
+        }
+        list[i].row[59] = cand_bit(has_non_ascii_alpha)
+        list[i].row[60] = std.f64.log1p(list[i].row[60].to_f64()).to_f32()
+        list[i].row[61] = std.f64.log1p(names_low.len().to_f64()).to_f32()
+        list[i].row[64] = cand_bit(low.contains("read more") || low.contains("subscribe") || low.contains("sign in") || low.contains("share this"))
+        let low_ws = split_ws_unicode(low)
+        let all_role = for wi in 0u64..low_ws.len() {
+            let lw = low_ws[wi]
+            if !(lw == "editor" || lw == "writer" || lw == "reporter" || lw == "correspondent" || lw == "senior" || lw == "staff") {
+                break false
+            }
+        } else {
+            true
+        }
+        list[i].row[68] = cand_bit(all_role)
+        let low_chars = count_scalars(low)
+        let is_prefix_of_full = false
+        if wc == 1u64 && low_chars >= 3u64 {
+            for ni in 0u64..names_low.len() {
+                if names_low[ni].contains(" ") && names_low[ni].starts_with(low) {
+                    is_prefix_of_full = true
+                    break
+                }
+            }
+        }
+        list[i].row[69] = cand_bit(is_prefix_of_full)
+    }
+    list
+}
+
+pub fn count_scalars(s: str) -> u64 {
+    let b = std.bytes.of_str(s)
+    let bv = b.view_of()
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bv.len() {
+        let (_, st) = decode_utf8_at(bv, i)
+        if st == 0u64 { break }
+        n = n + 1u64
+        i = i + st
+    }
+    n
+}

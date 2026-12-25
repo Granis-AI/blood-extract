@@ -1,0 +1,1713 @@
+namespace core;
+
+// Fast HTML5-aware DOM tree builder, context annotator, entity decoder, and
+// atomic block partitioner matching WebSift html.rs (zero unsafe, zero traps).
+
+@derive(Copy)
+pub struct CtxFlags {
+    // Bitmask for deterministic sorted flag parity (avoids slow Vec/Set clones).
+    // Chrome bits (0..22):
+    //   0:backdrop 1:breadcrumb 2:comment 3:consent 4:cookie 5:drawer 6:footer
+    //   7:lightbox 8:menu 9:modal 10:newsletter 11:overlay 12:pagination 13:popup
+    //   14:promo 15:recommend 16:related 17:share 18:sidebar 19:social 20:subscribe 21:toast
+    chrome: u32,
+    // Extraction bits (0..10):
+    //   0:article-body 1:author 2:byline 3:date 4:entry-content 5:headline
+    //   6:post-content 7:publish 8:time 9:title
+    ext: u32,
+}
+
+@derive(Copy)
+pub struct Context {
+    in_nav: bool,
+    in_header: bool,
+    in_footer: bool,
+    in_aside: bool,
+    in_article: bool,
+    is_hidden: bool,
+    flags: CtxFlags,
+}
+
+pub fn empty_context() -> Context {
+    Context {
+        in_nav: false,
+        in_header: false,
+        in_footer: false,
+        in_aside: false,
+        in_article: false,
+        is_hidden: false,
+        flags: CtxFlags { chrome: 0u32, ext: 0u32 },
+    }
+}
+
+pub fn chrome_names_sorted(mask: u32) -> Vec<str> {
+    let names: Vec<str> = [
+        "backdrop", "breadcrumb", "comment", "consent", "cookie", "drawer", "footer",
+        "lightbox", "menu", "modal", "newsletter", "overlay", "pagination", "popup",
+        "promo", "recommend", "related", "share", "sidebar", "social", "subscribe", "toast",
+    ]
+    let out: Vec<str> = []
+    for i in 0u64..names.len() {
+        if ((mask >> i.to_u32()) & 1u32) != 0u32 {
+            out.push(names[i].clone())
+        }
+    }
+    out
+}
+
+pub fn ext_names_sorted(mask: u32) -> Vec<str> {
+    let names: Vec<str> = [
+        "article-body", "author", "byline", "date", "entry-content", "headline",
+        "post-content", "publish", "time", "title",
+    ]
+    let out: Vec<str> = []
+    for i in 0u64..names.len() {
+        if ((mask >> i.to_u32()) & 1u32) != 0u32 {
+            out.push(names[i].clone())
+        }
+    }
+    out
+}
+
+pub fn has_chrome_flag(ctx: Context, name: str) -> bool {
+    let bit: u32 = if name == "backdrop" { 0u32 }
+        else if name == "breadcrumb" { 1u32 }
+        else if name == "comment" { 2u32 }
+        else if name == "consent" { 3u32 }
+        else if name == "cookie" { 4u32 }
+        else if name == "drawer" { 5u32 }
+        else if name == "footer" { 6u32 }
+        else if name == "lightbox" { 7u32 }
+        else if name == "menu" { 8u32 }
+        else if name == "modal" { 9u32 }
+        else if name == "newsletter" { 10u32 }
+        else if name == "overlay" { 11u32 }
+        else if name == "pagination" { 12u32 }
+        else if name == "popup" { 13u32 }
+        else if name == "promo" { 14u32 }
+        else if name == "recommend" { 15u32 }
+        else if name == "related" { 16u32 }
+        else if name == "share" { 17u32 }
+        else if name == "sidebar" { 18u32 }
+        else if name == "social" { 19u32 }
+        else if name == "subscribe" { 20u32 }
+        else if name == "toast" { 21u32 }
+        else { return false }
+    ((ctx.flags.chrome >> bit) & 1u32) != 0u32
+}
+
+pub fn has_ext_flag(ctx: Context, name: str) -> bool {
+    let bit: u32 = if name == "article-body" { 0u32 }
+        else if name == "author" { 1u32 }
+        else if name == "byline" { 2u32 }
+        else if name == "date" { 3u32 }
+        else if name == "entry-content" { 4u32 }
+        else if name == "headline" { 5u32 }
+        else if name == "post-content" { 6u32 }
+        else if name == "publish" { 7u32 }
+        else if name == "time" { 8u32 }
+        else if name == "title" { 9u32 }
+        else { return false }
+    ((ctx.flags.ext >> bit) & 1u32) != 0u32
+}
+
+pub fn count_bits_u32(x: u32) -> u64 {
+    let v = x
+    let n: u64 = 0u64
+    while v != 0u32 {
+        n = n + (v & 1u32).to_u64()
+        v = v >> 1u32
+    }
+    n
+}
+
+pub struct Block {
+    tag: str,
+    text: str,
+    md_inline: str,
+    rows: Vec<Vec<str>>,
+    teaser: bool,
+    word_count: u64,
+    link_word_count: u64,
+    link_count: u64,
+    dom_depth: u64,
+    parent_id: u64,
+    table_semantics: bool,
+    context: Context,
+}
+
+pub struct DomNode {
+    tag: str,
+    attrs: Vec<(str, str)>,
+    text: str,
+    parent: u64,
+    depth: u64,
+    end: u64,
+    children: Vec<u64>,
+    ctx: Context,
+    code: bool,
+    anchor: bool,
+    skip: bool,
+    has_block: bool,
+    layout: bool,
+    prose: bool,
+    math: bool,
+    has_br: bool,
+    sr_only: bool,
+}
+
+pub fn DomNode.attr(n: DomNode, key: str) -> str {
+    for i in 0u64..n.attrs.len() {
+        if n.attrs[i].0 == key {
+            return n.attrs[i].1.clone()
+        }
+    }
+    ""
+}
+
+pub fn DomNode.has_attr(n: DomNode, key: str) -> bool {
+    for i in 0u64..n.attrs.len() {
+        if n.attrs[i].0 == key {
+            return true
+        }
+    }
+    false
+}
+
+fn DomNode.set_attr(mut n: DomNode, move key: str, move val: str) {
+    for i in 0u64..n.attrs.len() {
+        if n.attrs[i].0 == key {
+            return
+        }
+    }
+    n.attrs.push((move key, move val))
+}
+
+pub struct Document {
+    nodes: Vec<DomNode>,
+}
+
+fn win1252_cp(cp: u32) -> u32 {
+    if cp == 0u32 { return 0xFFFDu32 }
+    if cp >= 128u32 && cp <= 159u32 {
+        let table: Vec<u32> = [
+            0x20ACu32, 0x0081u32, 0x201Au32, 0x0192u32, 0x201Eu32, 0x2026u32, 0x2020u32, 0x2021u32,
+            0x02C6u32, 0x2030u32, 0x0160u32, 0x2039u32, 0x0152u32, 0x008Du32, 0x017Du32, 0x008Fu32,
+            0x0090u32, 0x2018u32, 0x2019u32, 0x201Cu32, 0x201Du32, 0x2022u32, 0x2013u32, 0x2014u32,
+            0x02DCu32, 0x2122u32, 0x0161u32, 0x203Au32, 0x0153u32, 0x009Du32, 0x017Eu32, 0x0178u32,
+        ]
+        return table[(cp - 128u32).to_u64()]
+    }
+    if is_valid_scalar(cp) { cp } else { 0xFFFDu32 }
+}
+
+fn hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u32()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u32()) }
+    .None
+}
+
+fn decode_entities_mode(input: str, is_attr: bool) -> str {
+    let bytes = std.bytes.of_str(input)
+    let bv = bytes.view_of()
+    let len = bv.len()
+    let out = std.bytes.Bytes.with_capacity(len)
+    let pos: u64 = 0u64
+    while pos < len {
+        if bv[pos] != 38u8 {
+            out.push_byte(bv[pos])
+            pos = pos + 1u64
+            continue
+        }
+        let s = pos + 1u64
+        if s < len && bv[s] == 35u8 {
+            let p = s + 1u64
+            let is_hex = p < len && (bv[p] == 120u8 || bv[p] == 88u8)
+            if is_hex { p = p + 1u64 }
+            let cp: u32 = 0u32
+            let digits: u64 = 0u64
+            while p < len {
+                let d_opt: Option<u32> = if is_hex {
+                    hex_val(bv[p])
+                } else if bv[p] >= 48u8 && bv[p] <= 57u8 {
+                    .Some((bv[p] - 48u8).to_u32())
+                } else {
+                    .None
+                }
+                let .Some(d) = d_opt else { break }
+                if cp < 0x1000000u32 {
+                    cp = cp * (if is_hex { 16u32 } else { 10u32 }) + d
+                }
+                p = p + 1u64
+                digits = digits + 1u64
+            }
+            if digits > 0u64 {
+                push_utf8_scalar(mut out, win1252_cp(cp))
+                if p < len && bv[p] == 59u8 { p = p + 1u64 }
+                pos = p
+                continue
+            }
+        }
+        let max_n: u64 = 0u64
+        while max_n < 32u64 && s + max_n < len {
+            let b = bv[s + max_n]
+            if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) {
+                max_n = max_n + 1u64
+            } else {
+                break
+            }
+        }
+        let found = false
+        let j = max_n
+        while j >= 1u64 {
+            let nbuf = std.bytes.Bytes.with_capacity(j)
+            nbuf.push_bytes(bv[s..(s + j)])
+            let name = nbuf.into_str_lossy()
+            if lookup_entity(name) is .Some((cp, legacy)) {
+                let semi = s + j < len && bv[s + j] == 59u8
+                let blocked_attr = is_attr && (j < max_n || (s + j < len && bv[s + j] == 61u8))
+                if semi || (legacy && !blocked_attr) {
+                    push_utf8_scalar(mut out, cp)
+                    pos = s + j + (if semi { 1u64 } else { 0u64 })
+                    found = true
+                    break
+                }
+            }
+            j = j - 1u64
+        }
+        if !found {
+            out.push_byte(38u8)
+            pos = s
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => input.clone() }
+}
+
+pub fn decode_entities(html: str) -> str {
+    decode_entities_mode(html, false)
+}
+
+// Tag classification helpers (exact match to WebSift html.rs).
+fn is_void(t: str) -> bool {
+    t == "area" || t == "base" || t == "br" || t == "col" || t == "embed"
+        || t == "hr" || t == "img" || t == "input" || t == "link" || t == "meta"
+        || t == "param" || t == "source" || t == "track" || t == "wbr"
+}
+
+fn is_non_visible(t: str) -> bool {
+    t == "head" || t == "script" || t == "style" || t == "noscript"
+        || t == "template" || t == "svg" || t == "canvas" || t == "iframe"
+        || t == "marquee" || t == "select" || t == "textarea"
+}
+
+fn is_block_tag(t: str) -> bool {
+    t == "address" || t == "article" || t == "aside" || t == "blockquote"
+        || t == "body" || t == "caption" || t == "dd" || t == "details"
+        || t == "dialog" || t == "div" || t == "dl" || t == "dt"
+        || t == "fieldset" || t == "figcaption" || t == "figure" || t == "footer"
+        || t == "form" || t == "h1" || t == "h2" || t == "h3" || t == "h4"
+        || t == "h5" || t == "h6" || t == "header" || t == "hgroup" || t == "hr"
+        || t == "li" || t == "main" || t == "nav" || t == "ol" || t == "p"
+        || t == "pre" || t == "section" || t == "summary" || t == "table"
+        || t == "tbody" || t == "td" || t == "tfoot" || t == "th" || t == "thead"
+        || t == "tr" || t == "ul"
+}
+
+fn is_atomic_stop(t: str) -> bool {
+    t == "pre" || t == "h1" || t == "h2" || t == "h3" || t == "h4" || t == "h5" || t == "h6" || t == "figcaption"
+}
+
+fn is_layout_marker(t: str) -> bool {
+    t == "article" || t == "main" || t == "h1" || t == "nav"
+}
+
+fn is_heading_tag(t: str) -> bool {
+    t == "h1" || t == "h2" || t == "h3" || t == "h4" || t == "h5" || t == "h6"
+}
+
+fn is_code_tag(t: str) -> bool {
+    t == "code" || t == "pre" || t == "kbd" || t == "samp"
+}
+
+fn is_readable_para_block(t: str) -> bool {
+    t != "body" && t != "li" && t != "tbody" && t != "td" && t != "tfoot" && t != "th" && t != "thead" && t != "tr" && is_block_tag(t)
+}
+
+fn is_p_closing(t: str) -> bool {
+    t == "address" || t == "article" || t == "aside" || t == "blockquote"
+        || t == "details" || t == "dialog" || t == "dd" || t == "div"
+        || t == "dl" || t == "dt" || t == "fieldset" || t == "figcaption"
+        || t == "figure" || t == "footer" || t == "form" || is_heading_tag(t)
+        || t == "header" || t == "hgroup" || t == "hr" || t == "li" || t == "main"
+        || t == "nav" || t == "ol" || t == "p" || t == "pre" || t == "section"
+        || t == "table" || t == "ul"
+}
+
+fn is_table_struct(t: str) -> bool {
+    t == "table" || t == "thead" || t == "tbody" || t == "tfoot"
+        || t == "tr" || t == "td" || t == "th" || t == "caption" || t == "colgroup"
+}
+
+fn is_tsection(t: str) -> bool {
+    t == "thead" || t == "tbody" || t == "tfoot"
+}
+
+fn is_td_th(t: str) -> bool {
+    t == "td" || t == "th"
+}
+
+fn is_endtag_barrier(t: str) -> bool {
+    t == "#document" || t == "html" || t == "body" || t == "table"
+        || t == "thead" || t == "tbody" || t == "tfoot" || t == "tr"
+        || t == "td" || t == "th" || t == "template"
+}
+
+fn is_p_barrier(t: str) -> bool {
+    is_endtag_barrier(t) || t == "caption" || t == "button" || t == "article"
+        || t == "section" || t == "div" || t == "li" || t == "blockquote"
+        || t == "aside" || t == "nav" || t == "header" || t == "footer"
+        || t == "main" || t == "form" || t == "figure" || t == "figcaption"
+        || t == "details" || t == "dialog" || t == "fieldset" || t == "dd"
+        || t == "dt" || t == "dl" || t == "ol" || t == "ul" || t == "pre"
+        || t == "address" || t == "hgroup"
+}
+
+fn is_slug_stopword(w: str) -> bool {
+    w == "a" || w == "an" || w == "and" || w == "are" || w == "as" || w == "at"
+        || w == "be" || w == "by" || w == "for" || w == "from" || w == "how"
+        || w == "in" || w == "into" || w == "is" || w == "it" || w == "of"
+        || w == "on" || w == "or" || w == "our" || w == "that" || w == "the"
+        || w == "this" || w == "to" || w == "we" || w == "what" || w == "when"
+        || w == "where" || w == "who" || w == "why" || w == "with" || w == "you" || w == "your"
+}
+
+fn split_camel_tokens(s: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(s)
+    let bv = bytes.view_of()
+    let len = bv.len()
+    let out = std.bytes.Bytes.with_capacity(len + 8u64)
+    let prev: u8 = 0u8
+    for i in 0u64..len {
+        let b = bv[i]
+        let is_alnum = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if !is_alnum {
+            out.push_byte(32u8)
+        } else {
+            let is_upper = b >= 65u8 && b <= 90u8
+            let prev_lower_or_digit = (prev >= 97u8 && prev <= 122u8) || (prev >= 48u8 && prev <= 57u8)
+            let prev_upper = prev >= 65u8 && prev <= 90u8
+            let next_lower = i + 1u64 < len && bv[i + 1u64] >= 97u8 && bv[i + 1u64] <= 122u8
+            if is_upper && (prev_lower_or_digit || (prev_upper && next_lower)) {
+                out.push_byte(32u8)
+            }
+            out.push_byte(if is_upper { b + 32u8 } else { b })
+        }
+        prev = b
+    }
+    let norm = out.into_str_lossy()
+    split_ws_unicode(norm)
+}
+
+priv fn apply_flags(cur: CtxFlags, s: str, chrome: bool, ext: bool, code: bool) -> CtxFlags {
+    let words = split_camel_tokens(s)
+    let n = words.len()
+    if n == 0u64 { return cur }
+    let has_overlay = false
+    let has_sidebar = false
+    for i in 1u64..n {
+        let a = words[i - 1u64]
+        let b = words[i]
+        if (a == "hero" || a == "image") && b == "overlay" { has_overlay = true }
+        if ((a == "with" || a == "has" || a == "and" || a == "no") && b == "sidebar")
+            || (a == "sidebar" && (b == "enabled" || b == "layout" || b == "wrapper" || b == "grid"))
+        {
+            has_sidebar = true
+        }
+    }
+    let cm = cur.chrome
+    let em = cur.ext
+    let prev = ""
+    for i in 0u64..n {
+        let w = words[i]
+        if chrome {
+            if w == "backdrop" { cm = cm | (1u32 << 0u32) }
+            else if w == "breadcrumb" || w == "breadcrumbs" { cm = cm | (1u32 << 1u32) }
+            else if (w == "comment" || w == "comments") && !code { cm = cm | (1u32 << 2u32) }
+            else if w == "consent" { cm = cm | (1u32 << 3u32) }
+            else if w == "cookie" || w == "cookies" || w == "cookiebanner" { cm = cm | (1u32 << 4u32) }
+            else if w == "drawer" { cm = cm | (1u32 << 5u32) }
+            else if w == "footer" { cm = cm | (1u32 << 6u32) }
+            else if w == "lightbox" { cm = cm | (1u32 << 7u32) }
+            else if w == "menu" { cm = cm | (1u32 << 8u32) }
+            else if w == "modal" { cm = cm | (1u32 << 9u32) }
+            else if w == "newsletter" { cm = cm | (1u32 << 10u32) }
+            else if w == "overlay" && !has_overlay { cm = cm | (1u32 << 11u32) }
+            else if w == "pagination" { cm = cm | (1u32 << 12u32) }
+            else if w == "popup" { cm = cm | (1u32 << 13u32) }
+            else if w == "promo" { cm = cm | (1u32 << 14u32) }
+            else if w == "recommend" || w == "recommendation" || w == "recommendations" || w == "recommended" { cm = cm | (1u32 << 15u32) }
+            else if w == "related" { cm = cm | (1u32 << 16u32) }
+            else if w == "share" { cm = cm | (1u32 << 17u32) }
+            else if w == "sidebar" && !has_sidebar { cm = cm | (1u32 << 18u32) }
+            else if w == "social" { cm = cm | (1u32 << 19u32) }
+            else if w == "subscribe" { cm = cm | (1u32 << 20u32) }
+            else if w == "toast" { cm = cm | (1u32 << 21u32) }
+        }
+        if ext {
+            if w == "author" || w == "authors" || w == "contributor" || w == "contributors" || w == "writer" {
+                em = em | (1u32 << 1u32)
+            } else if w == "byline" || (prev == "by" && w == "line") {
+                em = em | (1u32 << 2u32)
+            } else if w == "date" || w == "dateline" || w == "timestamp"
+                || (prev == "posted" && w == "on") || (prev == "last" && w == "edited")
+            {
+                em = em | (1u32 << 3u32)
+            } else if (w == "time" || w == "datetime") && prev != "read" && prev != "reading" {
+                em = em | (1u32 << 8u32)
+            } else if w == "headline" {
+                em = em | (1u32 << 5u32)
+            } else if w == "title" {
+                em = em | (1u32 << 9u32)
+            } else if prev == "entry" && w == "content" {
+                em = em | (1u32 << 4u32)
+            } else if (prev == "post" || prev == "blog") && (w == "body" || w == "content") {
+                em = em | (1u32 << 6u32)
+            } else if ((prev == "article" && (w == "body" || w == "content"))
+                || ((prev == "story" || prev == "markdown") && w == "body")
+                || (prev == "main" && w == "content")
+                || w == "prose")
+            {
+                em = em | (1u32 << 0u32)
+            }
+            if prev != "status" && (w == "publish" || w == "published" || w == "publishing"
+                || w == "pubdate" || w == "datepublished" || (prev == "pub" && w == "date"))
+            {
+                em = em | (1u32 << 7u32)
+            }
+        }
+        prev = w.clone()
+    }
+    CtxFlags { chrome: cm, ext: em }
+}
+
+fn intersect_ctx(a: Context, b: Context) -> Context {
+    Context {
+        in_nav: a.in_nav && b.in_nav,
+        in_header: a.in_header && b.in_header,
+        in_footer: a.in_footer && b.in_footer,
+        in_aside: a.in_aside && b.in_aside,
+        in_article: a.in_article && b.in_article,
+        is_hidden: a.is_hidden && b.is_hidden,
+        flags: CtxFlags {
+            chrome: a.flags.chrome & b.flags.chrome,
+            ext: a.flags.ext & b.flags.ext,
+        },
+    }
+}
+
+fn style_hiding(style: str) -> (bool, bool) {
+    let lower = std.text.ascii_lower_str(style)
+    let parts = lower.split(";")
+    let dn = false
+    let vh = false
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        let colon = p.find(":") catch { std.NotFound { .. } => continue }
+        let pb = std.bytes.of_str(p)
+        let kbuf = std.bytes.Bytes.with_capacity(colon)
+        kbuf.push_bytes(pb.view_of()[0u64..colon])
+        let vbuf = std.bytes.Bytes.with_capacity(pb.len() - colon - 1u64)
+        vbuf.push_bytes(pb.view_of()[(colon + 1u64)..pb.len()])
+        let k = (kbuf.into_str_lossy()).trim()
+        let v = (vbuf.into_str_lossy()).trim()
+        if v.ends_with("!important") {
+            let vb = std.bytes.of_str(v)
+            let nb = std.bytes.Bytes.with_capacity(vb.len() - 10u64)
+            nb.push_bytes(vb.view_of()[0u64..(vb.len() - 10u64)])
+            v = (nb.into_str_lossy()).trim()
+        }
+        if k == "display" && v == "none" { dn = true }
+        if k == "visibility" && v == "hidden" { vh = true }
+    }
+    (dn, vh)
+}
+
+fn is_sr_only_class(cls: str) -> bool {
+    let lower = std.text.ascii_lower_str(cls)
+    let words = split_ws_unicode(lower)
+    for i in 0u64..words.len() {
+        let w = words[i].replace("_", "-")
+        if w == "sr-only" || w == "sronly" || w == "visually-hidden" || w == "visuallyhidden"
+            || w == "screen-reader-text" || w == "screen-reader-only"
+            || w == "screenreadertext" || w == "screenreaderonly"
+            || w == "a11y-hidden" || w == "a11yhidden" || w == "u-visually-hidden" || w == "offscreen"
+        {
+            return true
+        }
+    }
+    false
+}
+
+fn needs_inline_space(prev_c: u32, next_c: u32) -> bool {
+    if is_unicode_space(prev_c) || is_unicode_space(next_c) { return false }
+    if prev_c == 40u32 || prev_c == 91u32 || prev_c == 123u32 { return false }
+    if next_c == 44u32 || next_c == 46u32 || next_c == 59u32 || next_c == 58u32
+        || next_c == 33u32 || next_c == 63u32 || next_c == 41u32
+        || next_c == 93u32 || next_c == 125u32
+    {
+        return false
+    }
+    !is_cjk(prev_c) && !is_cjk(next_c)
+}
+
+fn last_scalar(bytes: [u8]) -> Option<u32> {
+    let n = bytes.len()
+    if n == 0u64 { return .None }
+    let cs = n - 1u64
+    while cs > 0u64 && (bytes[cs] & 0xC0u8) == 0x80u8 { cs = cs - 1u64 }
+    let (c, _) = decode_utf8_at(bytes, cs)
+    .Some(c)
+}
+
+fn first_scalar(bytes: [u8]) -> Option<u32> {
+    if bytes.is_empty() { return .None }
+    let (c, _) = decode_utf8_at(bytes, 0u64)
+    .Some(c)
+}
+
+fn push_collapsed_text(mut out: std.bytes.Bytes, s: str, separate: bool) {
+    let bytes = std.bytes.of_str(s)
+    let bv = bytes.view_of()
+    if separate {
+        if last_scalar(out.view_of()) is .Some(a) {
+            if first_scalar(bv) is .Some(b) {
+                if needs_inline_space(a, b) {
+                    out.push_byte(32u8)
+                }
+            }
+        }
+    }
+    let i: u64 = 0u64
+    while i < bv.len() {
+        let (c, step) = decode_utf8_at(bv, i)
+        if step == 0u64 { break }
+        if is_unicode_space(c) || c == 0xFEFFu32 {
+            let ov = out.view_of()
+            if ov.len() > 0u64 {
+                let lb = ov[ov.len() - 1u64]
+                if lb != 32u8 && lb != 10u8 {
+                    out.push_byte(32u8)
+                }
+            }
+        } else {
+            push_utf8_scalar(mut out, c)
+        }
+        i = i + step
+    }
+}
+
+fn clean_lines(s: str) -> str {
+    let trimmed = trim_js(s)
+    let lines = trimmed.split("\n")
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0u64..lines.len() {
+        let ov = out.view_of()
+        if ov.len() > 0u64 {
+            let two_nl = ov.len() >= 2u64 && ov[ov.len() - 2u64] == 10u8 && ov[ov.len() - 1u64] == 10u8
+            if !two_nl {
+                out.push_byte(10u8)
+            }
+        }
+        // Trim only ASCII spaces & tabs per line (matches html.rs).
+        let lb = std.bytes.of_str(lines[i])
+        let lv = lb.view_of()
+        let ls: u64 = 0u64
+        while ls < lv.len() && (lv[ls] == 32u8 || lv[ls] == 9u8) { ls = ls + 1u64 }
+        let le = lv.len()
+        while le > ls && (lv[le - 1u64] == 32u8 || lv[le - 1u64] == 9u8) { le = le - 1u64 }
+        if le > ls {
+            out.push_bytes(lv[ls..le])
+        }
+    }
+    out.into_str_lossy()
+}
+
+fn ends_with_space_nl_open(bytes: [u8]) -> bool {
+    if bytes.is_empty() { return true }
+    let b = bytes[bytes.len() - 1u64]
+    b == 32u8 || b == 10u8 || b == 40u8 || b == 91u8 || b == 123u8
+}
+
+fn parse_node_attrs(bytes: [u8], pos: u64, mut node: DomNode) -> Option<u64> {
+    let i = pos
+    let len = bytes.len()
+    loop {
+        while i < len && (is_ascii_space_b(bytes[i]) || bytes[i] == 47u8) { i = i + 1u64 }
+        if i >= len { return .None }
+        if bytes[i] == 62u8 {
+            return .Some(i + 1u64)
+        }
+        let ks = i
+        while i < len && !is_ascii_space_b(bytes[i]) && bytes[i] != 61u8 && bytes[i] != 47u8 && bytes[i] != 62u8 {
+            i = i + 1u64
+        }
+        if i == ks {
+            i = i + 1u64
+            continue
+        }
+        let kbuf = std.bytes.Bytes.with_capacity(i - ks)
+        for j in ks..i {
+            let b = bytes[j]
+            kbuf.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+        }
+        let key = kbuf.into_str_lossy()
+        while i < len && is_ascii_space_b(bytes[i]) { i = i + 1u64 }
+        let val = ""
+        if i < len && bytes[i] == 61u8 {
+            i = i + 1u64
+            while i < len && is_ascii_space_b(bytes[i]) { i = i + 1u64 }
+            if i >= len { return .None }
+            let vs = i
+            let ve = i
+            if bytes[i] == 34u8 || bytes[i] == 39u8 {
+                let q = bytes[i]
+                i = i + 1u64
+                vs = i
+                while i < len && bytes[i] != q { i = i + 1u64 }
+                ve = i
+                if i < len { i = i + 1u64 }
+            } else {
+                vs = i
+                while i < len && !is_ascii_space_b(bytes[i]) && bytes[i] != 62u8 { i = i + 1u64 }
+                ve = i
+            }
+            if ve > vs {
+                let vbuf = std.bytes.Bytes.with_capacity(ve - vs)
+                vbuf.push_bytes(bytes[vs..ve])
+                let raw_v = vbuf.into_str_lossy()
+                val = decode_entities_mode(raw_v, true)
+            }
+        }
+        node.set_attr(move key, move val)
+    }
+}
+
+fn is_ascii_space_b(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+fn is_alpha_b(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn add_text_node(mut d: Vec<DomNode>, top: u64, raw: str, is_raw: bool) {
+    if raw.is_empty() { return }
+    let text = if is_raw { raw.clone() } else { decode_entities_mode(raw, false) }
+    if text.is_empty() { return }
+    let kids = d[top].children.view_of()
+    if !kids.is_empty() {
+        let last_id = kids[kids.len() - 1u64]
+        if d[last_id].tag.is_empty() {
+            d[last_id].text.push(text)
+            return
+        }
+    }
+    let idx = d.len()
+    let p_depth = d[top].depth
+    let p_ctx = d[top].ctx
+    let p_code = d[top].code
+    let p_anchor = d[top].anchor
+    let p_skip = d[top].skip
+    d[top].children.push(idx)
+    d.push(DomNode {
+        tag: "",
+        attrs: [],
+        text: move text,
+        parent: top,
+        depth: p_depth + 1u64,
+        end: idx + 1u64,
+        children: [],
+        ctx: p_ctx,
+        code: p_code,
+        anchor: p_anchor,
+        skip: p_skip,
+        has_block: false,
+        layout: false,
+        prose: false,
+        math: false,
+        has_br: false,
+        sr_only: false,
+    })
+}
+
+fn inherit_node(mut node: DomNode, parent: DomNode) {
+    let cls = node.attr("class")
+    let sr_only = parent.sr_only || is_sr_only_class(cls)
+    let t = node.tag.clone()
+    let role = std.text.ascii_lower_str(node.attr("role").trim())
+    let c = parent.ctx
+    if t == "nav" || role == "navigation" { c.in_nav = true }
+    if t == "header" || role == "banner" { c.in_header = true }
+    if t == "footer" || role == "contentinfo" { c.in_footer = true }
+    if t == "aside" || role == "complementary" { c.in_aside = true }
+    if t == "article" || role == "article" { c.in_article = true }
+    let (dn, vh) = style_hiding(node.attr("style"))
+    if !c.is_hidden {
+        if node.has_attr("hidden")
+            || std.text.ascii_lower_str(node.attr("aria-hidden").trim()) == "true"
+            || dn || vh
+        {
+            c.is_hidden = true
+        }
+    }
+    let code = parent.code || is_code_tag(t)
+    if t != "html" && t != "body" {
+        c.flags = apply_flags(c.flags, cls, true, true, code)
+        if !node.attrs.is_empty() {
+            let raw_id = node.attr("id")
+            let testid = node.attr("data-testid")
+            let id_ext = if t == "article" || is_heading_tag(t) { "" } else { raw_id.clone() }
+            let ext_str = "${id_ext} ${node.attr("itemprop")} ${node.attr("rel")} ${testid} ${node.attr("aria-label")}"
+            c.flags = apply_flags(c.flags, ext_str, false, true, code)
+            let id_words = split_camel_tokens(raw_id)
+            let has_stop = for wi in 0u64..id_words.len() {
+                if is_slug_stopword(id_words[wi]) { break true }
+            } else {
+                false
+            }
+            let slug = t == "section" && (id_words.len() >= 4u64 || (id_words.len() >= 3u64 && has_stop))
+            let id_ch = if slug { "" } else { raw_id }
+            let ch_str = "${id_ch} ${role} ${testid}"
+            c.flags = apply_flags(c.flags, ch_str, true, false, code)
+        }
+    }
+    if t == "time" {
+        c.flags = CtxFlags { chrome: c.flags.chrome, ext: c.flags.ext | (1u32 << 8u32) }
+    }
+    let anchor = t == "a" || (parent.anchor && t != "html" && t != "body")
+    node.skip = parent.skip || is_non_visible(t)
+    node.code = code
+    node.anchor = anchor
+    node.sr_only = sr_only
+    node.ctx = c
+}
+
+fn close_in_scope(mut d: Vec<DomNode>, top: u64, target: str, mode: u8) -> u64 {
+    // mode: 0=exact p, 1=li, 2=dt/dd, 3=tr, 4=td/th, 5=tsection, 6=option, 7=optgroup, 8=head, 9=endtag_any
+    let i = top
+    let end_len = d.len()
+    while i != 0u64 {
+        let ct = d[i].tag.clone()
+        let hit = match mode {
+            0u8 => ct == "p",
+            1u8 => ct == "li",
+            2u8 => ct == "dt" || ct == "dd",
+            3u8 => ct == "tr",
+            4u8 => is_td_th(ct),
+            5u8 => is_tsection(ct),
+            6u8 => ct == "option",
+            7u8 => ct == "option" || ct == "optgroup",
+            8u8 => ct == "head",
+            _ => ct == target,
+        }
+        if hit {
+            let p = d[i].parent
+            let cur = top
+            while cur != p {
+                d[cur].end = end_len
+                cur = d[cur].parent
+            }
+            return p
+        }
+        let barrier = match mode {
+            0u8 => is_p_barrier(ct),
+            1u8 => ct == "#document" || ct == "html" || ct == "body" || ct == "ul" || ct == "ol" || ct == "menu" || ct == "dir" || ct == "table" || ct == "td" || ct == "th" || ct == "template",
+            2u8 => ct == "#document" || ct == "html" || ct == "body" || ct == "dl" || ct == "table" || ct == "td" || ct == "th" || ct == "template",
+            3u8 => ct == "#document" || ct == "html" || ct == "body" || ct == "table" || ct == "thead" || ct == "tbody" || ct == "tfoot" || ct == "template",
+            4u8 => ct == "#document" || ct == "html" || ct == "body" || ct == "tr" || ct == "table" || ct == "thead" || ct == "tbody" || ct == "tfoot" || ct == "template",
+            5u8 => ct == "#document" || ct == "html" || ct == "body" || ct == "table" || ct == "template",
+            6u8 => ct == "#document" || ct == "html" || ct == "body" || ct == "select" || ct == "optgroup" || ct == "datalist" || ct == "template",
+            7u8 => ct == "#document" || ct == "html" || ct == "body" || ct == "select" || ct == "template",
+            8u8 => ct == "#document" || ct == "html",
+            _ => {
+                if is_endtag_barrier(target) || is_table_struct(target) {
+                    ct == "html" || ct == "body"
+                } else {
+                    is_endtag_barrier(ct)
+                }
+            }
+        }
+        if barrier { break }
+        i = d[i].parent
+    }
+    top
+}
+
+fn direct_row_cells(d: [DomNode], row_id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let kids = d[row_id].children.view_of()
+    for k in 0u64..kids.len() {
+        let j = kids[k]
+        if is_td_th(d[j].tag) {
+            out.push(j)
+        }
+    }
+    out
+}
+
+fn table_row_ids(d: [DomNode], table_id: u64, direct: bool) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    let end = d[table_id].end
+    let j = table_id + 1u64
+    while j < end {
+        let t = d[j].tag.clone()
+        if t == "tr" {
+            rows.push(j)
+            j = d[j].end
+            continue
+        }
+        if t == "table" || (direct && !is_tsection(t)) {
+            j = d[j].end
+            continue
+        }
+        j = j + 1u64
+    }
+    rows
+}
+
+fn render_node(d: [DomNode], root: u64, mode: u8) -> str {
+    // mode: 0=Readable, 1=Prose, 2=Pre, 3=Spaced, 4=Markdown
+    let out = std.bytes.Bytes.new()
+    let stack_j: Vec<u64> = []
+    let stack_start: Vec<u64> = []
+    let stack_prev: Vec<bool> = []
+    let stack_math: Vec<bool> = []
+    let prev = false
+    let math = false
+    let end = d[root].end
+    let i = root
+    while i < end || !stack_j.is_empty() {
+        if !stack_j.is_empty() {
+            let top_k = stack_j.len() - 1u64
+            let j = stack_j[top_k]
+            if d[j].end == i {
+                let start = stack_start[top_k]
+                prev = stack_prev[top_k]
+                math = stack_math[top_k]
+                let _ = stack_j.pop() catch { std.NotFound { .. } => 0u64 }
+                let _ = stack_start.pop() catch { std.NotFound { .. } => 0u64 }
+                let _ = stack_prev.pop() catch { std.NotFound { .. } => false }
+                let _ = stack_math.pop() catch { std.NotFound { .. } => false }
+                let t = d[j].tag.clone()
+                if j == root { break }
+                if mode == 4u8 && t == "a" {
+                    let href = d[j].attr("href").trim()
+                    let lc = std.text.ascii_lower_str(href)
+                    if lc.starts_with("http://") || lc.starts_with("https://") || (href.starts_with("/") && !href.starts_with("//")) {
+                        let ov = out.view_of()
+                        if ov.len() > start {
+                            let inner_b = std.bytes.Bytes.with_capacity(ov.len() - start)
+                            inner_b.push_bytes(ov[start..ov.len()])
+                            let inner = (inner_b.into_str_lossy()).trim()
+                            if !inner.is_empty() {
+                                out.truncate(start)
+                                out.push_byte(91u8)
+                                out.push_str(inner)
+                                out.push_str("](")
+                                out.push_str(href)
+                                out.push_byte(41u8)
+                            }
+                        }
+                    }
+                } else if mode == 2u8 {
+                    if out.len() > start && (t == "div" || t == "p" || t == "li" || t == "tr") {
+                        let ov = out.view_of()
+                        if ov.is_empty() || ov[ov.len() - 1u64] != 10u8 {
+                            out.push_byte(10u8)
+                        }
+                    }
+                } else if mode == 0u8 || mode == 1u8 {
+                    if t == "li" {
+                        let ov = out.view_of()
+                        if ov.is_empty() || ov[ov.len() - 1u64] != 10u8 {
+                            out.push_byte(10u8)
+                        }
+                        prev = false
+                    } else if is_readable_para_block(t) {
+                        out.push_str("\n\n")
+                        prev = false
+                    } else if out.len() > start {
+                        prev = true
+                    }
+                }
+                continue
+            }
+        }
+        let n = d[i]
+        let t = n.tag.clone()
+        let normal = mode == 0u8 || mode == 1u8
+        let skip_sub = if i == root {
+            false
+        } else if mode == 4u8 {
+            n.ctx.is_hidden && !t.is_empty()
+        } else {
+            let katex_skip = normal && math && (
+                t == "annotation"
+                || std.text.ascii_lower_str(n.attr("aria-hidden")) == "true"
+                || split_ws_unicode(n.attr("class")).contains("katex-html")
+            )
+            is_non_visible(t) || katex_skip
+        }
+        if skip_sub {
+            i = n.end
+            continue
+        }
+        if t.is_empty() {
+            if mode == 2u8 || mode == 4u8 {
+                out.push_str(n.text)
+            } else {
+                push_collapsed_text(mut out, n.text, mode == 3u8)
+            }
+            prev = false
+            i = i + 1u64
+            continue
+        }
+        if t == "br" {
+            out.push_byte(if mode == 3u8 { 32u8 } else { 10u8 })
+            prev = false
+            i = i + 1u64
+            continue
+        }
+        if i != root && normal {
+            if t == "pre" || t == "table" {
+                out.push_str("\n\n")
+                if mode != 1u8 {
+                    out.push_str(readable_node(d, i))
+                    out.push_str("\n\n")
+                }
+                i = n.end
+                prev = false
+                continue
+            }
+            if t == "li" {
+                let ov = out.view_of()
+                if ov.is_empty() || ov[ov.len() - 1u64] != 10u8 {
+                    out.push_byte(10u8)
+                }
+            } else if is_readable_para_block(t) {
+                out.push_str("\n\n")
+            } else if prev && !n.code {
+                // Peek first non-space char inside non-skipped descendants.
+                let first_c: Option<u32> = .None
+                for k in i..n.end {
+                    if !d[k].skip && !d[k].text.is_empty() {
+                        let ts = d[k].text.trim_start()
+                        if !ts.is_empty() {
+                            first_c = first_scalar(std.bytes.of_str(ts).view_of())
+                            break
+                        }
+                    }
+                }
+                if last_scalar(out.view_of()) is .Some(a) {
+                    if first_c is .Some(b) {
+                        if needs_inline_space(a, b) {
+                            out.push_byte(32u8)
+                        }
+                    }
+                }
+            }
+        }
+        stack_j.push(i)
+        stack_start.push(out.len())
+        stack_prev.push(prev)
+        stack_math.push(math)
+        prev = false
+        if n.math && split_ws_unicode(n.attr("class")).contains("katex") {
+            math = true
+        }
+        i = i + 1u64
+    }
+    let res = out.into_str_lossy()
+    if mode == 4u8 {
+        return res
+    }
+    if mode == 3u8 {
+        return trim_js(res)
+    }
+    if mode == 2u8 {
+        let norm = res.replace("\r\n", "\n").replace("\r", "\n")
+        let lines = norm.split("\n")
+        let lo: u64 = 0u64
+        while lo < lines.len() && lines[lo].trim().is_empty() { lo = lo + 1u64 }
+        let hi = lines.len()
+        while hi > lo && lines[hi - 1u64].trim().is_empty() { hi = hi - 1u64 }
+        let out_lines: Vec<str> = []
+        for k in lo..hi { out_lines.push(lines[k].clone()) }
+        return std.text.join(out_lines, "\n")
+    }
+    clean_lines(res)
+}
+
+pub fn spaced_node(d: [DomNode], i: u64) -> str {
+    render_node(d, i, 3u8)
+}
+
+fn table_matrix(d: [DomNode], rows: [u64]) -> Vec<Vec<str>> {
+    let grid: Vec<Vec<str>> = []
+    for r in 0u64..rows.len() {
+        let cells = direct_row_cells(d, rows[r])
+        let row: Vec<str> = []
+        for c in 0u64..cells.len() {
+            row.push(spaced_node(d, cells[c]))
+        }
+        grid.push(move row)
+    }
+    grid
+}
+
+pub fn readable_node(d: [DomNode], i: u64) -> str {
+    let t = d[i].tag.clone()
+    if t == "pre" { return render_node(d, i, 2u8) }
+    if t != "table" { return render_node(d, i, 0u8) }
+    let raw_rows = table_row_ids(d, i, true)
+    let ids: Vec<u64> = []
+    for k in 0u64..raw_rows.len() {
+        if !direct_row_cells(d, raw_rows[k]).is_empty() {
+            ids.push(raw_rows[k])
+        }
+    }
+    if ids.is_empty() { return spaced_node(d, i) }
+    let grid = table_matrix(d, ids.view_of())
+    let w = grid[0].len()
+    let first = ids[0]
+    let first_cells = direct_row_cells(d, first)
+    let has_th = for k in 0u64..first_cells.len() {
+        if d[first_cells[k]].tag == "th" { break true }
+    } else {
+        false
+    }
+    let all_bold = w > 0u64 && for k in 0u64..first_cells.len() {
+        let txt = grid[0][k]
+        if txt.is_empty() { break false }
+        let cid = first_cells[k]
+        let hit = for m in (cid + 1u64)..d[cid].end {
+            let mt = d[m].tag.clone()
+            if (mt == "strong" || mt == "b") && !d[m].skip && spaced_node(d, m) == txt {
+                break true
+            }
+        } else {
+            false
+        }
+        if !hit { break false }
+    } else {
+        true
+    }
+    let header = d[d[first].parent].tag == "thead" || has_th || all_bold
+    let rect = for r in 0u64..grid.len() {
+        if grid[r].len() != w { break false }
+    } else {
+        true
+    }
+    let non_empty_after_0 = true
+    let idx: u64 = 0u64
+    for r in 0u64..grid.len() {
+        for c in 0u64..grid[r].len() {
+            if idx > 0u64 && grid[r][c].is_empty() { non_empty_after_0 = false }
+            idx = idx + 1u64
+        }
+    }
+    let no_spans = true
+    for r in 0u64..ids.len() {
+        let cells = direct_row_cells(d, ids[r])
+        for c in 0u64..cells.len() {
+            let cs = d[cells[c]].attr("colspan")
+            let rs = d[cells[c]].attr("rowspan")
+            if (!cs.is_empty() && cs != "1") || (!rs.is_empty() && rs != "1") {
+                no_spans = false
+            }
+        }
+    }
+    let simple = header && ids.len() > 1u64 && w >= 2u64 && w <= 16u64 && rect && non_empty_after_0 && no_spans
+    let lines: Vec<str> = []
+    if simple {
+        for r in 1u64..grid.len() {
+            lines.push("- ${grid[r][0]}")
+            for k in 1u64..w {
+                lines.push("  - ${grid[0][k]}: ${grid[r][k]}")
+            }
+        }
+    } else {
+        for r in 0u64..grid.len() {
+            let row_parts: Vec<str> = []
+            for c in 0u64..grid[r].len() {
+                if !grid[r][c].is_empty() {
+                    row_parts.push(grid[r][c].clone())
+                }
+            }
+            if !row_parts.is_empty() {
+                lines.push(std.text.join(row_parts, " | "))
+            }
+        }
+    }
+    let cap = ""
+    let kids = d[i].children.view_of()
+    for k in 0u64..kids.len() {
+        let kid = kids[k]
+        if d[kid].tag == "caption" {
+            cap = spaced_node(d, kid)
+            break
+        }
+    }
+    let body = std.text.join(lines, "\n")
+    if !cap.is_empty() && !body.is_empty() { "${cap}\n\n${body}" }
+    else if !cap.is_empty() { cap }
+    else { body }
+}
+
+fn has_own_hiding(node: DomNode) -> bool {
+    if node.has_attr("hidden") || std.text.ascii_lower_str(node.attr("aria-hidden").trim()) == "true" {
+        return true
+    }
+    let (dn, vh) = style_hiding(node.attr("style"))
+    dn || vh
+}
+
+fn visible_text_len(d: [DomNode], scope: u64) -> u64 {
+    let total: u64 = 0u64
+    let i = scope + 1u64
+    let end = d[scope].end
+    while i < end {
+        if d[i].skip || d[i].ctx.is_hidden {
+            i = d[i].end
+            continue
+        }
+        if d[i].tag.is_empty() {
+            let t = trim_js(d[i].text)
+            if !t.is_empty() {
+                total = total + utf16_len(t)
+            }
+        }
+        i = i + 1u64
+    }
+    total
+}
+
+fn reveal_anti_fouc(mut d: Vec<DomNode>, candidates: [u64]) {
+    let best_idx: u64 = 0u64
+    let best_len: u64 = 0u64
+    for ci in 0u64..candidates.len() {
+        let idx = candidates[ci]
+        if d[idx].sr_only { continue }
+        let end = d[idx].end
+        let has_p_or_sec = for k in idx..end {
+            if d[k].tag == "p" || d[k].tag == "section" { break true }
+        } else {
+            false
+        }
+        if !has_p_or_sec { continue }
+        let len = utf16_len(readable_node(d.view_of(), idx))
+        if len > best_len {
+            best_len = len
+            best_idx = idx
+        }
+    }
+    if best_len < 200u64 { return }
+    let scope: u64 = for k in 1u64..d.len() {
+        if d[k].tag == "body" { break k }
+    } else {
+        0u64
+    }
+    if visible_text_len(d.view_of(), scope) * 4u64 >= best_len {
+        return
+    }
+    let end = d[best_idx].end
+    let i = best_idx
+    while i < end {
+        if i != best_idx && has_own_hiding(d[i]) {
+            i = d[i].end
+            continue
+        }
+        let nc = d[i].ctx
+        nc.is_hidden = false
+        d[i].ctx = nc
+        i = i + 1u64
+    }
+}
+
+fn find_raw_end(bytes: [u8], pos: u64, tag: str) -> u64 {
+    let len = bytes.len()
+    let tn = tag.len()
+    let i = pos
+    while i + 2u64 + tn < len {
+        if bytes[i] == 60u8 && bytes[i + 1u64] == 47u8 {
+            let ok = for k in 0u64..tn {
+                let b = bytes[i + 2u64 + k]
+                let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+                if lb != tag.byte(k) { break false }
+            } else {
+                true
+            }
+            if ok {
+                let after = bytes[i + 2u64 + tn]
+                if is_ascii_space_b(after) || after == 62u8 {
+                    return i
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    len
+}
+
+pub fn parse_html(html: str) -> Document {
+    let bytes = std.bytes.of_str(html)
+    let bv = bytes.view_of()
+    let len = bv.len()
+    let d: Vec<DomNode> = [DomNode {
+        tag: "#document", attrs: [], text: "", parent: 0u64, depth: 0u64, end: 0u64,
+        children: [], ctx: empty_context(), code: false, anchor: false, skip: false,
+        has_block: false, layout: false, prose: false, math: false, has_br: false, sr_only: false,
+    }]
+    let top: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < len {
+        if bv[pos] != 60u8 {
+            let start = pos
+            while pos < len && bv[pos] != 60u8 { pos = pos + 1u64 }
+            let buf = std.bytes.Bytes.with_capacity(pos - start)
+            buf.push_bytes(bv[start..pos])
+            let raw = buf.into_str_lossy()
+            add_text_node(mut d, top, raw, false)
+            continue
+        }
+        if pos + 4u64 <= len && bv[pos + 1u64] == 33u8 && bv[pos + 2u64] == 45u8 && bv[pos + 3u64] == 45u8 {
+            let i = pos + 4u64
+            let found = len
+            while i + 2u64 < len {
+                if bv[i] == 45u8 && bv[i + 1u64] == 45u8 && bv[i + 2u64] == 62u8 {
+                    found = i + 3u64
+                    break
+                }
+                i = i + 1u64
+            }
+            pos = found
+            continue
+        }
+        if pos + 1u64 < len && (bv[pos + 1u64] == 33u8 || bv[pos + 1u64] == 63u8) {
+            let i = pos + 1u64
+            let found = len
+            while i < len {
+                if bv[i] == 62u8 { found = i + 1u64; break }
+                i = i + 1u64
+            }
+            pos = found
+            continue
+        }
+        let closing = pos + 1u64 < len && bv[pos + 1u64] == 47u8
+        let p = pos + (if closing { 2u64 } else { 1u64 })
+        if closing {
+            while p < len && is_ascii_space_b(bv[p]) { p = p + 1u64 }
+        }
+        if p >= len || !is_alpha_b(bv[p]) {
+            add_text_node(mut d, top, "<", false)
+            pos = p
+            continue
+        }
+        let ns = p
+        while p < len && !is_ascii_space_b(bv[p]) && bv[p] != 47u8 && bv[p] != 62u8 { p = p + 1u64 }
+        if p >= len { break }
+        let nbuf = std.bytes.Bytes.with_capacity(p - ns)
+        for j in ns..p {
+            let b = bv[j]
+            nbuf.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+        }
+        let tname = nbuf.into_str_lossy()
+        if closing {
+            while p < len && bv[p] != 62u8 { p = p + 1u64 }
+            if p >= len { break }
+            pos = p + 1u64
+            if !is_void(tname) && tname != "body" && tname != "html" {
+                top = close_in_scope(mut d, top, tname, 9u8)
+            }
+            continue
+        }
+        let node = DomNode {
+            tag: tname.clone(), attrs: [], text: "", parent: 0u64, depth: 0u64, end: 0u64,
+            children: [], ctx: empty_context(), code: false, anchor: false, skip: false,
+            has_block: false, layout: false, prose: false, math: false, has_br: false, sr_only: false,
+        }
+        let .Some(after_attrs) = parse_node_attrs(bv, p, mut node) else { break }
+        pos = after_attrs
+        if d[top].tag == "head" && (is_block_tag(tname) || tname == "a" || tname == "img" || tname == "br" || tname == "center") {
+            d[top].end = d.len()
+            top = d[top].parent
+        }
+        if is_p_closing(tname) {
+            top = close_in_scope(mut d, top, tname, 0u8)
+        }
+        if tname == "li" { top = close_in_scope(mut d, top, tname, 1u8) }
+        else if tname == "dd" || tname == "dt" { top = close_in_scope(mut d, top, tname, 2u8) }
+        else if tname == "tr" { top = close_in_scope(mut d, top, tname, 3u8) }
+        else if is_td_th(tname) { top = close_in_scope(mut d, top, tname, 4u8) }
+        else if is_tsection(tname) { top = close_in_scope(mut d, top, tname, 5u8) }
+        else if tname == "option" { top = close_in_scope(mut d, top, tname, 6u8) }
+        else if tname == "optgroup" { top = close_in_scope(mut d, top, tname, 7u8) }
+        else if tname == "body" { top = close_in_scope(mut d, top, tname, 8u8) }
+
+        let idx = d.len()
+        node.parent = top
+        node.depth = d[top].depth + 1u64
+        node.end = idx + 1u64
+        inherit_node(mut node, d[top])
+        d[top].children.push(idx)
+        d.push(move node)
+        if !is_void(tname) {
+            top = idx
+        }
+        if tname == "script" || tname == "style" || tname == "textarea" || tname == "title" {
+            let close_pos = find_raw_end(bv, pos, tname)
+            if close_pos > pos {
+                let rbuf = std.bytes.Bytes.with_capacity(close_pos - pos)
+                rbuf.push_bytes(bv[pos..close_pos])
+                let raw_t = rbuf.into_str_lossy()
+                add_text_node(mut d, top, raw_t, tname != "title")
+            }
+            pos = close_pos
+        }
+    }
+    let total = d.len()
+    while top != 0u64 {
+        d[top].end = total
+        top = d[top].parent
+    }
+    d[0].end = total
+    let ri = total
+    while ri > 1u64 {
+        ri = ri - 1u64
+        if d[ri].skip { continue }
+        if d[ri].tag == "table" && !d[ri].layout {
+            let rows = table_row_ids(d.view_of(), ri, true)
+            if rows.len() == 1u64 {
+                let has_th_cap = for k in ri..d[ri].end {
+                    if d[k].tag == "th" || d[k].tag == "caption" { break true }
+                } else {
+                    false
+                }
+                if !has_th_cap {
+                    let cells = direct_row_cells(d.view_of(), rows[0])
+                    let found_prose = for ci in 0u64..cells.len() {
+                        let rendered = render_node(d.view_of(), cells[ci], 1u8)
+                        let paras = rendered.split("\n\n")
+                        let long_n: u64 = 0u64
+                        for pi in 0u64..paras.len() {
+                            if utf16_len(paras[pi]) >= 100u64 { long_n = long_n + 1u64 }
+                        }
+                        if long_n >= 3u64 { break true }
+                    } else {
+                        false
+                    }
+                    if found_prose {
+                        d[rows[0]].prose = true
+                        d[ri].layout = true
+                    }
+                }
+            }
+        }
+        let p = d[ri].parent
+        let rt = d[ri].tag.clone()
+        let lay = d[ri].layout || is_layout_marker(rt) || (d[p].tag == "table" && (rt == "div" || rt == "section") && d[ri].has_block)
+        let blk = d[ri].has_block || is_block_tag(rt)
+        let mth = d[ri].math || rt == "math"
+        let br = d[ri].has_br || rt == "br"
+        if lay { d[p].layout = true }
+        if blk { d[p].has_block = true }
+        if mth { d[p].math = true }
+        if br { d[p].has_br = true }
+    }
+    let vis_hidden: Vec<u64> = []
+    for i in 1u64..total {
+        let p = d[i].parent
+        if d[p].ctx.is_hidden || !d[i].ctx.is_hidden { continue }
+        if d[i].has_attr("hidden") || std.text.ascii_lower_str(d[i].attr("aria-hidden").trim()) == "true" {
+            continue
+        }
+        let (dn, vh) = style_hiding(d[i].attr("style"))
+        if !vh || dn { continue }
+        let role = std.text.ascii_lower_str(d[i].attr("role").trim())
+        if role == "tabpanel" || role == "dialog" || role == "menu" || role == "tooltip" {
+            continue
+        }
+        vis_hidden.push(i)
+    }
+    if !vis_hidden.is_empty() {
+        reveal_anti_fouc(mut d, vis_hidden.view_of())
+    }
+    Document { nodes: move d }
+}
+
+fn emit_block(d: [DomNode], i: u64, items: [u64], tag: str, move text: str, mut out: Vec<(u64, Block)>) {
+    if text.is_empty() { return }
+    let wc = count_ws_words(text)
+    let link_count: u64 = 0u64
+    let link_words: u64 = 0u64
+    let has_ctx = false
+    let ctx = empty_context()
+    for it in 0u64..items.len() {
+        let id = items[it]
+        for j in id..d[id].end {
+            if d[j].skip { continue }
+            if d[j].tag == "a" {
+                link_count = link_count + 1u64
+                if !d[d[j].parent].anchor && !d[i].anchor {
+                    link_words = link_words + count_ws_words(spaced_node(d, j))
+                }
+            }
+            if !d[j].text.trim().is_empty() {
+                let nc = d[d[j].parent].ctx
+                if has_ctx {
+                    ctx = intersect_ctx(ctx, nc)
+                } else {
+                    ctx = nc
+                    has_ctx = true
+                }
+            }
+        }
+    }
+    if d[i].anchor {
+        if link_count == 0u64 { link_count = 1u64 }
+        link_words = wc
+    }
+    if link_words > wc { link_words = wc }
+    let p = i
+    let teaser = false
+    for _ in 0u64..4u64 {
+        p = d[p].parent
+        let words = split_camel_tokens(d[p].attr("class"))
+        for wi in 0u64..words.len() {
+            if words[wi] == "teaser" { teaser = true }
+        }
+    }
+    let rows: Vec<Vec<str>> = if tag == "table" {
+        let rids = table_row_ids(d, i, false)
+        table_matrix(d, rids.view_of())
+    } else {
+        []
+    }
+    let t_role = std.text.ascii_lower_str(d[i].attr("role").trim())
+    let has_tsem = tag == "table" && (
+        t_role == "table" || t_role == "grid" || t_role == "treegrid"
+        || for k in i..d[i].end {
+            let kt = d[k].tag.clone()
+            if kt == "th" || kt == "caption" || kt == "thead" { break true }
+        } else {
+            false
+        }
+    )
+    let md_in = render_node(d, i, 4u8)
+    let final_ctx = if has_ctx { ctx } else { d[i].ctx }
+    out.push((i, Block {
+        tag: tag.clone(),
+        text: move text,
+        md_inline: move md_in,
+        rows: move rows,
+        teaser: teaser,
+        word_count: wc,
+        link_word_count: link_words,
+        link_count: link_count,
+        dom_depth: d[i].depth,
+        parent_id: d[i].parent,
+        table_semantics: has_tsem,
+        context: final_ctx,
+    }))
+}
+
+fn flush_inline(d: [DomNode], i: u64, raw_items: [u64], prose: bool, mut out: Vec<(u64, Block)>) {
+    let lo: u64 = 0u64
+    let hi = raw_items.len()
+    while lo < hi && d[raw_items[lo]].tag.is_empty() && d[raw_items[lo]].text.trim().is_empty() {
+        lo = lo + 1u64
+    }
+    while hi > lo && d[raw_items[hi - 1u64]].tag.is_empty() && d[raw_items[hi - 1u64]].text.trim().is_empty() {
+        hi = hi - 1u64
+    }
+    if lo >= hi { return }
+    let items = raw_items[lo..hi]
+    let buf = std.bytes.Bytes.new()
+    let prev = false
+    for k in 0u64..items.len() {
+        let j = items[k]
+        let t = d[j].tag.clone()
+        if t.is_empty() {
+            push_collapsed_text(mut buf, d[j].text, false)
+            prev = false
+        } else if t == "br" {
+            buf.push_byte(10u8)
+            prev = false
+        } else {
+            let sub = readable_node(d, j)
+            if sub.is_empty() { continue }
+            if prev {
+                if last_scalar(buf.view_of()) is .Some(a) {
+                    if first_scalar(std.bytes.of_str(sub).view_of()) is .Some(b) {
+                        if needs_inline_space(a, b) {
+                            buf.push_byte(32u8)
+                        }
+                    }
+                }
+            }
+            buf.push_str(sub)
+            prev = true
+        }
+    }
+    let raw_s = buf.into_str_lossy()
+    let s = clean_lines(raw_s)
+    if prose {
+        let sp_opt: Option<u64> = try { .Some(s.find(" ")?) } catch { std.NotFound { .. } => .None }
+        if sp_opt is .Some(sp) {
+            let sb = std.bytes.of_str(s)
+            let mb = std.bytes.Bytes.with_capacity(sp)
+            mb.push_bytes(sb.view_of()[0u64..sp])
+            let yb = std.bytes.Bytes.with_capacity(sb.len() - sp - 1u64)
+            yb.push_bytes(sb.view_of()[(sp + 1u64)..sb.len()])
+            let ms = to_lower_unicode(mb.into_str_lossy())
+            let ys = yb.into_str_lossy()
+            if ys.len() == 4u64 && is_ascii_digit_b(ys.byte(0u64)) && is_ascii_digit_b(ys.byte(1u64))
+                && is_ascii_digit_b(ys.byte(2u64)) && is_ascii_digit_b(ys.byte(3u64))
+                && month_number(ms) is .Some(_)
+            {
+                return
+            }
+        }
+    }
+    let primary = if items.len() == 1u64 && !d[items[0]].tag.is_empty() { items[0] } else { i }
+    let tag = if prose { "p" } else { "#inline" }
+    emit_block(d, primary, items, tag, move s, mut out)
+}
+
+fn is_ascii_digit_b(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+struct BlockTask {
+    id: u64,
+    prose: bool,
+    has_run: bool,
+    run: Vec<u64>,
+}
+
+pub fn indexed_blocks(doc: Document) -> Vec<(u64, Block)> {
+    let d = doc.nodes.view_of()
+    let out: Vec<(u64, Block)> = []
+    let work: Vec<BlockTask> = []
+    let k: u64 = 1u64
+    while k < d.len() {
+        if !d[k].skip && d[k].tag == "body" {
+            work.push(BlockTask { id: k, prose: false, has_run: false, run: [] })
+            k = d[k].end
+        } else {
+            k = k + 1u64
+        }
+    }
+    if work.is_empty() {
+        work.push(BlockTask { id: 0u64, prose: false, has_run: false, run: [] })
+    }
+    // Reverse work slice so pop() processes in document order.
+    reverse_tasks(mut work, 0u64)
+    while !work.is_empty() {
+        let task = work.pop() catch { std.NotFound { .. } => break }
+        if task.has_run {
+            flush_inline(d, task.id, task.run.view_of(), task.prose, mut out)
+            continue
+        }
+        let i = task.id
+        let prose = task.prose
+        let t = d[i].tag.clone()
+        if t == "td" && d[d[i].parent].prose {
+            prose = true
+            let words = count_ws_words(spaced_node(d, i))
+            if words > 0u64 {
+                let lw: u64 = 0u64
+                for j in i..d[i].end {
+                    if d[j].tag == "a" && !d[j].skip && !d[d[j].parent].anchor {
+                        lw = lw + count_ws_words(spaced_node(d, j))
+                    }
+                }
+                if lw >= words { continue }
+            }
+        }
+        let stop = is_atomic_stop(t) || (t == "table" && !d[i].layout)
+            || (!prose && t != "body" && is_block_tag(t) && !d[i].has_block)
+        if stop {
+            if prose && t == "table" {
+                let has_a = false
+                let has_img = false
+                for j in i..d[i].end {
+                    if d[j].tag == "a" { has_a = true }
+                    if d[j].tag == "img" { has_img = true }
+                }
+                if has_a && has_img && table_row_ids(d, i, true).len() == 1u64 && utf16_len(spaced_node(d, i)) < 100u64 {
+                    continue
+                }
+            }
+            let rtxt = readable_node(d, i)
+            emit_block(d, i, [i], t, move rtxt, mut out)
+            continue
+        }
+        let base = work.len()
+        let pending: Vec<u64> = []
+        let br = false
+        let kids = d[i].children.view_of()
+        for ci in 0u64..kids.len() {
+            let j = kids[ci]
+            let c_tag = d[j].tag.clone()
+            if prose && br && c_tag.is_empty() && d[j].text.trim().is_empty() {
+                continue
+            }
+            let split = prose && br && c_tag == "br"
+            br = !split && c_tag == "br"
+            if d[j].skip { continue }
+            if split || is_block_tag(c_tag) || d[j].has_block || (prose && c_tag == "font" && d[j].has_br) {
+                if !pending.is_empty() {
+                    let take = pending
+                    pending = []
+                    work.push(BlockTask { id: i, prose: prose, has_run: true, run: move take })
+                }
+                if !split {
+                    work.push(BlockTask { id: j, prose: prose, has_run: false, run: [] })
+                }
+            } else {
+                pending.push(j)
+            }
+        }
+        if !pending.is_empty() {
+            work.push(BlockTask { id: i, prose: prose, has_run: true, run: move pending })
+        }
+        reverse_tasks(mut work, base)
+    }
+    out
+}
+
+fn reverse_tasks(mut v: Vec<BlockTask>, from: u64) {
+    let n = v.len()
+    if from + 1u64 >= n { return }
+    let lo = from
+    let hi = n - 1u64
+    while lo < hi {
+        let a = BlockTask { id: v[lo].id, prose: v[lo].prose, has_run: v[lo].has_run, run: v[lo].run.clone() }
+        let b = BlockTask { id: v[hi].id, prose: v[hi].prose, has_run: v[hi].has_run, run: v[hi].run.clone() }
+        v[lo] = move b
+        v[hi] = move a
+        lo = lo + 1u64
+        hi = hi - 1u64
+    }
+}
+
+pub fn extract_blocks(doc: Document) -> Vec<Block> {
+    let indexed = indexed_blocks(doc)
+    let out: Vec<Block> = Vec.with_capacity(indexed.len())
+    for item in move indexed {
+        out.push(move item.1)
+    }
+    out
+}

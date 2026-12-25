@@ -1,0 +1,369 @@
+namespace core;
+
+// Title sightings and the 44-column Tiny title head, reusing body context.
+// Exact port of WebSift title_rank.rs.
+
+fn t_flag(b: bool) -> f32 { if b { 1.0f32 } else { 0.0f32 } }
+fn t_log(n: u64) -> f32 { std.f64.log1p(n.to_f64()).to_f32() }
+
+fn title_strip(s: str) -> str {
+    let seps: Vec<str> = [" | ", " :: ", " » ", " · ", " • ", " — ", " – ", " - "]
+    for i in 0u64..seps.len() {
+        let sep = seps[i]
+        if rsplit_once_str(s, sep) is .Some((a, b)) {
+            if sep == " — " || sep == " – " || sep == " - " {
+                if count_ws_words(a) >= 3u64 && count_ws_words(b) <= 3u64 && utf16_len(b) <= 35u64 {
+                    if first_scalar_of(b) is .Some(fc) {
+                        if is_unicode_upper(fc) { return a }
+                    }
+                }
+            } else if (count_ws_words(a) >= 2u64 || utf16_len(a) >= 12u64) && count_ws_words(b) <= 5u64 && utf16_len(b) <= 45u64 {
+                return a
+            }
+        }
+    }
+    s.clone()
+}
+
+fn title_tokens(s: str) -> Vec<str> {
+    cand_tokens(s)
+}
+
+fn title_sim(a: [str], b: [str]) -> (f32, f32) {
+    let bag: std.Map<str, u64> = std.Map.new()
+    for i in 0u64..a.len() {
+        let prev = match bag.lookup_str(a[i]) { .Some(v) => v, .None => 0u64 }
+        let _ = bag.put(a[i].clone(), prev + 1u64)
+    }
+    let n: u64 = 0u64
+    for i in 0u64..b.len() {
+        if bag.lookup_str(b[i]) is .Some(k) {
+            if k > 0u64 {
+                let _ = bag.put(b[i].clone(), k - 1u64)
+                n = n + 1u64
+            }
+        }
+    }
+    let den_ab: u64 = if a.len() + b.len() > 1u64 { a.len() + b.len() } else { 1u64 }
+    let den_a: u64 = if a.len() > 1u64 { a.len() } else { 1u64 }
+    (2.0f32 * n.to_f32() / den_ab.to_f32(), n.to_f32() / den_a.to_f32())
+}
+
+struct TitleItem {
+    text: str,
+    key: str,
+    tag: u64,
+    display: u64,
+    has_block: bool,
+    block: u64,
+    count: u64,
+    row: Vec<f32>,
+    priority: f32,
+}
+
+fn clean_title_tail(s: str) -> str {
+    if s.ends_with(" #") {
+        let sb = std.bytes.of_str(s)
+        let out = std.bytes.Bytes.with_capacity(sb.len() - 2u64)
+        out.push_bytes(sb.view_of()[0u64..(sb.len() - 2u64)])
+        let t = try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+        return trim_js(t)
+    }
+    let sb = std.bytes.of_str(s)
+    let sv = sb.view_of()
+    let end = sv.len()
+    while end > 0u64 {
+        let p = end - 1u64
+        while p > 0u64 && (sv[p] & 0xC0u8) == 0x80u8 { p = p - 1u64 }
+        let (c, _) = decode_utf8_at(sv, p)
+        if c == 0xACu32 || c == 0xB6u32 || c == 0xA7u32 || c == 0x1F517u32 {
+            end = p
+        } else { break }
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    out.push_bytes(sv[0u64..end])
+    let t = try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+    trim_js(t)
+}
+
+fn pool_add(
+    mut items: Vec<TitleItem>,
+    mut index: std.Map<str, u64>,
+    raw: str,
+    display: u64,
+    tag: u64,
+    has_block: bool,
+    block: u64,
+    r: [f32],
+) {
+    let s = collapse_ws_unicode(raw)
+    let t = clean_title_tail(s)
+    if utf16_len(t) > 350u64 || count_ws_words(t) > 55u64 { return }
+    let key = std.text.join(title_tokens(t), " ")
+    if key.is_empty() { return }
+    if index.lookup_str(key) is .Some(i) {
+        items[i].count = items[i].count + 1u64
+        if display > items[i].display {
+            items[i].display = display
+            items[i].text = t.clone()
+        }
+        if tag > items[i].tag {
+            items[i].tag = tag
+            items[i].has_block = has_block
+            items[i].block = block
+        }
+        if r[1] > items[i].row[1] {
+            items[i].row[1] = r[1]
+        }
+        if has_block {
+            for j in 6u64..23u64 {
+                let is_max = (j >= 6u64 && j <= 9u64) || (j >= 12u64 && j <= 14u64)
+                if is_max {
+                    if r[j] > items[i].row[j] { items[i].row[j] = r[j] }
+                } else {
+                    if r[j] < items[i].row[j] { items[i].row[j] = r[j] }
+                }
+            }
+        }
+    } else {
+        let rc = make_zero_f32(44u64)
+        for j in 0u64..44u64 { rc[j] = r[j] }
+        let idx = items.len()
+        let _ = index.put(key.clone(), idx)
+        items.push(TitleItem {
+            text: move t,
+            key: move key,
+            tag: tag,
+            display: display,
+            has_block: has_block,
+            block: block,
+            count: 1u64,
+            row: move rc,
+            priority: 0.0f32,
+        })
+    }
+}
+
+pub fn rank_title(x: FeatureInput, w: WeightsBundle) -> Option<str> fails { ExtractError } {
+    let m = x.meta
+    let og = title_strip(m.og)
+    let tw = title_strip(m.twitter)
+    let refs: Vec<Vec<str>> = [
+        title_tokens(m.og),
+        title_tokens(og),
+        title_tokens(m.title),
+        title_tokens(tw),
+    ]
+    let items: Vec<TitleItem> = []
+    let index: std.Map<str, u64> = std.Map.new()
+    let prefix: Vec<u64> = [0u64]
+    let total: u64 = 0u64
+    let cues: Vec<bool> = []
+    let first = true
+    let first_one = true
+    for i in 0u64..x.blocks.len() {
+        let b = x.blocks[i]
+        let r = x.rows[i].view_of()
+        let c = b.context
+        let hidden = c.is_hidden || r[34] > 0.0f32
+        let has_cue_ext = has_ext_flag(c, "author") || has_ext_flag(c, "byline")
+            || has_ext_flag(c, "date") || has_ext_flag(c, "publish") || has_ext_flag(c, "time")
+        cues.push(!c.is_hidden && utf16_len(b.text) <= 300u64 && (r[61] + r[62] > 0.0f32 || has_cue_ext))
+        let prose_ok = is_prose_tag(b.tag)
+            && ((b.word_count >= 15u64 && r[20] < 0.45f32) || (b.word_count >= 10u64 && r[20] < 0.25f32 && r[16] > 0.0f32))
+        if !hidden && !c.in_nav && !c.in_footer && r[58] + r[30] + r[32] + r[36] + r[38] == 0.0f32
+            && (prose_ok || (b.tag == "pre" && b.word_count >= 8u64 && r[20] < 0.3f32))
+        {
+            total = total + b.word_count
+        }
+        prefix.push(total)
+        let headline = has_ext_flag(c, "headline")
+        let is_cls = headline || has_ext_flag(c, "title")
+        let btok = title_tokens(b.text)
+        let msim: f32 = 0.0f32
+        for ri in 0u64..4u64 {
+            let (sv, _) = title_sim(btok.view_of(), refs[ri].view_of())
+            if sv > msim { msim = sv }
+        }
+        let tag: u64 = 0u64
+        let display: u64 = 0u64
+        if b.tag == "h1" {
+            tag = 4u64
+            display = if hidden { 35u64 } else { 60u64 }
+        } else if b.tag == "h2" {
+            tag = 3u64
+            display = if hidden { 30u64 } else { 50u64 }
+        } else if b.tag == "h3" {
+            tag = 2u64
+            display = if hidden { 28u64 } else { 45u64 }
+        } else if is_cls && (headline || r[46] <= 0.55f32) && count_ws_words(b.text) <= 35u64 {
+            tag = 1u64
+            display = if headline { 42u64 } else { 38u64 }
+        } else if i < 35u64 && !c.is_hidden && b.word_count >= 2u64 && b.word_count <= 35u64 && msim >= 0.65f32 {
+            tag = 1u64
+            display = 40u64
+        } else {
+            continue
+        }
+        let row = make_zero_f32(44u64)
+        let visible = tag >= 2u64 && !hidden && !c.in_nav
+        row[0] = 1.0f32
+        row[6] = t_flag(headline)
+        row[7] = t_flag(is_cls)
+        row[8] = t_flag(visible && first_one && tag == 4u64)
+        row[9] = t_flag(visible && first)
+        row[10] = t_flag(b.link_count == 1u64 && r[20] >= 0.7f32)
+        row[11] = 0.0f32
+        row[12] = r[26]
+        row[13] = r[25]
+        row[14] = r[24]
+        row[15] = r[29]
+        row[16] = r[27]
+        row[17] = r[28]
+        row[18] = r[36]
+        row[19] = r[58]
+        row[20] = t_flag(hidden)
+        row[21] = r[46]
+        row[22] = r[45]
+        if visible {
+            first = false
+            if tag == 4u64 { first_one = false }
+        }
+        pool_add(mut items, mut index, b.text, display, tag, true, i, row.view_of())
+    }
+    let head = make_zero_f32(44u64)
+    head[1] = 1.0f32
+    let ld: Vec<Vec<str>> = []
+    for ai in 0u64..m.articles.len() {
+        let h = m.articles[ai].headline
+        if !h.is_empty() {
+            pool_add(mut items, mut index, h, 26u64, 0u64, false, 0u64, head.view_of())
+            ld.push(title_tokens(h))
+        }
+    }
+    pool_add(mut items, mut index, og, 28u64, 0u64, false, 0u64, head.view_of())
+    if m.og != og { pool_add(mut items, mut index, m.og, 24u64, 0u64, false, 0u64, head.view_of()) }
+    pool_add(mut items, mut index, tw, 23u64, 0u64, false, 0u64, head.view_of())
+    if m.twitter != tw { pool_add(mut items, mut index, m.twitter, 20u64, 0u64, false, 0u64, head.view_of()) }
+    pool_add(mut items, mut index, m.title, 25u64, 0u64, false, 0u64, head.view_of())
+
+    if items.is_empty() { return .None }
+    if items.len() > 64u64 {
+        for item in mut items {
+            let r = item.row.view_of()
+            let tier: f32 = if item.tag == 4u64 || r[1] + r[6] > 0.0f32 { 20.0f32 }
+                else if item.tag >= 3u64 || r[7] > 0.0f32 { 10.0f32 }
+                else { 0.0f32 }
+            let ttok = title_tokens(item.text)
+            let msim: f32 = 0.0f32
+            for ri in 0u64..4u64 {
+                let (sv, _) = title_sim(ttok.view_of(), refs[ri].view_of())
+                if sv > msim { msim = sv }
+            }
+            let m15_16 = if r[15] > r[16] { r[15] } else { r[16] }
+            let m13_14 = if r[13] > r[14] { r[13] } else { r[14] }
+            let diff10 = r[1] - r[0]
+            let mp = if r[21] > diff10 { r[21] } else { diff10 }
+            item.priority = tier - 4.0f32 * m15_16 + 1.5f32 * m13_14 + 2.0f32 * msim - mp
+        }
+        items.sort_by(|a, b| cmp_f32_total(b.priority, a.priority))
+        let trunc: Vec<TitleItem> = Vec.with_capacity(64u64)
+        for i in 0u64..64u64 { trunc.push(items[i].clone()) }
+        items = move trunc
+    }
+    items.sort_by(|a, b| {
+        let c0 = cmp_f32_total(b.row[0], a.row[0])
+        if c0 != std.Ordering.Equal { return c0 }
+        let c1 = cmp_f32_total(a.row[21], b.row[21])
+        if c1 != std.Ordering.Equal { return c1 }
+        if b.tag < a.tag { return std.Ordering.Less }
+        if b.tag > a.tag { return std.Ordering.Greater }
+        let ck = cmp_utf16(a.key, b.key)
+        if ck < 0i32 { std.Ordering.Less }
+        else if ck > 0i32 { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+
+    let count = t_log(items.len())
+    let has_primary = false
+    let primary: Vec<str> = []
+    if !refs[1].is_empty() { primary = refs[1].clone(); has_primary = true }
+    else if !refs[0].is_empty() { primary = refs[0].clone(); has_primary = true }
+    else if !refs[2].is_empty() { primary = refs[2].clone(); has_primary = true }
+    else if !ld.is_empty() { primary = ld[0].clone(); has_primary = true }
+
+    let rows: Vec<Vec<f32>> = Vec.with_capacity(items.len())
+    for ii in 0u64..items.len() {
+        let r = items[ii].row.clone()
+        if items[ii].tag > 0u64 { r[6u64 - items[ii].tag] = 1.0f32 }
+        let s = items[ii].text
+        let t = title_tokens(s)
+        let wc = count_ws_words(s)
+        let slen = utf16_len(s)
+        r[23] = t_log(wc)
+        r[24] = t_log(slen)
+        let upper_n: u64 = 0u64
+        let alpha_n: u64 = 0u64
+        let sb = std.bytes.of_str(s)
+        let sv = sb.view_of()
+        let sp: u64 = 0u64
+        while sp < sv.len() {
+            let (ch, st) = decode_utf8_at(sv, sp)
+            if st == 0u64 { break }
+            if is_unicode_upper(ch) { upper_n = upper_n + 1u64 }
+            if is_unicode_alpha(ch) { alpha_n = alpha_n + 1u64 }
+            sp = sp + st
+        }
+        let aden: u64 = if alpha_n > 1u64 { alpha_n } else { 1u64 }
+        r[25] = upper_n.to_f32() / aden.to_f32()
+        r[26] = t_flag(ends_sentence_q(s))
+        for ri in 0u64..4u64 {
+            let (d0, _) = title_sim(t.view_of(), refs[ri].view_of())
+            r[27u64 + ri] = d0
+        }
+        let ld_max: f32 = 0.0f32
+        for li in 0u64..ld.len() {
+            let (d0, _) = title_sim(t.view_of(), ld[li].view_of())
+            if d0 > ld_max { ld_max = d0 }
+        }
+        r[31] = ld_max
+        r[33] = if has_primary {
+            let (_, recall) = title_sim(t.view_of(), primary.view_of())
+            recall
+        } else { 0.0f32 }
+        r[35] = t_flag(wc <= 2u64 && slen <= 24u64 && r[12] + r[15] > 0.0f32)
+        if items[ii].has_block {
+            let bi = items[ii].block
+            r[36] = t_log(total - prefix[bi + 1u64])
+            r[37] = t_log(prefix[bi])
+            r[38] = t_flag(x.page[4] > 0.0f32 && x.rows[bi][46] <= x.page[21])
+            let lo: u64 = if bi >= 5u64 { bi - 5u64 } else { 0u64 }
+            let hi = if bi + 7u64 < cues.len() { bi + 7u64 } else { cues.len() }
+            let near_cue = for ji in lo..hi {
+                if ji != bi && cues[ji] { break true }
+            } else {
+                false
+            }
+            r[39] = t_flag(near_cue)
+        } else {
+            r[36] = t_log(total)
+            r[38] = 1.0f32
+        }
+        r[40] = t_log(items[ii].count)
+        r[41] = count
+        r[42] = x.page[2]
+        r[43] = x.page[4]
+        rows.push(move r)
+    }
+    let scores = score_relative(w, Head.Title, rows.view_of(), 44u64)?
+    let best: u64 = 0u64
+    for i in 1u64..items.len() {
+        if scores[i] > scores[best] { best = i }
+    }
+    let win = items[best].text.clone()
+    let og_len = utf16_len(m.og)
+    if og_len >= 25u64 && win.contains(m.og) && og_len * 100u64 > utf16_len(win) * 48u64 {
+        return .Some(m.og.clone())
+    }
+    .Some(move win)
+}

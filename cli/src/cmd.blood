@@ -140,13 +140,610 @@ fn verify_phase0() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     0
 }
 
+fn json_str(v: core.JsonVal) -> str {
+    match v {
+        core.JsonVal.Text(s) => s.clone(),
+        core.JsonVal.Scalar(s) => s.clone(),
+        _ => "",
+    }
+}
+
+fn check_blocks_row(row: core.JsonVal, ri: u64) -> bool needs { std.sys.Stdio } {
+    if row is core.JsonVal.Arr(fields) {
+        let html = json_str(fields[0])
+        let doc = core.parse_html(html)
+        let blocks = core.extract_blocks(doc)
+        let exp_len = blocks.len() * 13u64 + 1u64
+        if exp_len != fields.len() {
+            print("blocks mismatch row ${ri}: got ${blocks.len()} blocks, want ${(fields.len() - 1u64) / 13u64}\n")
+            return false
+        }
+        let ok = true
+        for bi in 0u64..blocks.len() {
+            let b = blocks[bi]
+            let c = b.context
+            let base = 1u64 + bi * 13u64
+            let chrome = std.text.join(core.chrome_names_sorted(c.flags.chrome), ",")
+            let ext = std.text.join(core.ext_names_sorted(c.flags.ext), ",")
+            let actual: Vec<str> = [
+                b.tag.clone(),
+                b.text.clone(),
+                "${b.word_count}",
+                "${b.link_word_count}",
+                "${b.link_count}",
+                "${b.dom_depth}",
+                if c.in_nav { "true" } else { "false" },
+                if c.in_header { "true" } else { "false" },
+                if c.in_footer { "true" } else { "false" },
+                if c.in_article { "true" } else { "false" },
+                if c.is_hidden { "true" } else { "false" },
+                chrome,
+                ext,
+            ]
+            for k in 0u64..13u64 {
+                let want = json_str(fields[base + k])
+                if actual[k] != want {
+                    print("blocks mismatch row ${ri} block ${bi} field ${k}: got=[${actual[k]}] want=[${want}]\n")
+                    ok = false
+                }
+            }
+        }
+        return ok
+    }
+    print("error: row ${ri} is not array\n")
+    false
+}
+
+fn verify_blocks() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = try { std.sys.Fs.read_text("fixtures/blocks.json")? } catch {
+        std.sys.IoError { .. } => { print("error: cannot read fixtures/blocks.json\n"); return 1u8 }
+        std.Malformed { .. } => { print("error: malformed fixtures/blocks.json\n"); return 1u8 }
+    }
+    let .Some(root) = core.parse_json_relaxed(raw) else {
+        print("error: invalid blocks.json\n")
+        return 1u8
+    }
+    if root is core.JsonVal.Arr(rows) {
+        let passed: u64 = 0u64
+        let total = rows.len()
+        for ri in 0u64..total {
+            if check_blocks_row(rows[ri], ri) {
+                passed = passed + 1u64
+            }
+        }
+        print("blocks: ${passed}/${total} exact matches\n")
+        if passed != total { return 1u8 }
+        return 0u8
+    }
+    print("error: blocks.json is not an array\n")
+    1u8
+}
+
+fn parse_f64_csv(s: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let parts = s.split(",")
+    for i in 0u64..parts.len() {
+        let tok = parts[i].trim()
+        if tok.is_empty() { continue }
+        let v = try { std.num.parse_f64(tok)? } catch { std.Malformed { .. } => 0.0 }
+        out.push(v)
+    }
+    out
+}
+
+fn verify_selection() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = try { std.sys.Fs.read_text("fixtures/selection.json")? } catch {
+        std.sys.IoError { .. } => { print("error: cannot read fixtures/selection.json\n"); return 1u8 }
+        std.Malformed { .. } => { print("error: malformed fixtures/selection.json\n"); return 1u8 }
+    }
+    let .Some(root) = core.parse_json_relaxed(raw) else {
+        print("error: invalid selection.json\n"); return 1u8
+    }
+    if root is core.JsonVal.Arr(rows) {
+        let passed: u64 = 0u64
+        let total = rows.len()
+        for ri in 0u64..total {
+            if rows[ri] is core.JsonVal.Arr(f) {
+                let html = json_str(f[0])
+                let mode = if json_str(f[1]) == "true" { core.ExtractMode.MainContent } else { core.ExtractMode.Article }
+                let probs = parse_f64_csv(json_str(f[2]))
+                let span = parse_f64_csv(json_str(f[3]))
+                let want_idx = json_str(f[4])
+                let blocks = core.extract_blocks(core.parse_html(html))
+                let ok = true
+                for fi in 0u64..2u64 {
+                    let fmt = if fi == 0u64 { core.OutputFormat.Text } else { core.OutputFormat.Markdown }
+                    let col: u64 = if fi == 0u64 { 5u64 } else { 6u64 }
+                    let want_body = json_str(f[col])
+                    let res = try {
+                        core.extract_scored(blocks.view_of(), probs.view_of(), 0.5, .Some(span.view_of()), core.ExtractOptions {
+                            mode: mode, format: fmt, frontmatter: false,
+                        })?
+                    } catch {
+                        core.ExtractError.InvalidInput | core.ExtractError.InvalidCheckpoint => {
+                            print("selection error row ${ri} fmt ${fi}\n")
+                            ok = false
+                            continue
+                        }
+                    }
+                    let id_strs: Vec<str> = []
+                    for ii in 0u64..res.indices.len() { id_strs.push("${res.indices[ii]}") }
+                    let got_idx = std.text.join(id_strs, ",")
+                    let got_body = match res.body { .Some(s) => s, .None => "" }
+                    if got_idx != want_idx {
+                        print("selection idx mismatch row ${ri} fmt ${fi}: got=[${got_idx}] want=[${want_idx}]\n")
+                        ok = false
+                    }
+                    if got_body != want_body {
+                        print("selection body mismatch row ${ri} fmt ${fi}: got=[${got_body}] want=[${want_body}]\n")
+                        ok = false
+                    }
+                }
+                if ok { passed = passed + 1u64 }
+            }
+        }
+        print("selection: ${passed}/${total} exact matches\n")
+        if passed != total { return 1u8 }
+        return 0u8
+    }
+    1u8
+}
+
+fn check_f32_vec(name: str, label: str, got: [f32], want_val: core.JsonVal) -> (bool, f64) needs { std.sys.Stdio } {
+    if want_val is core.JsonVal.Arr(exp) {
+        if got.len() != exp.len() {
+            print("feat len mismatch ${name} ${label}: got=${got.len()} want=${exp.len()}\n")
+            return (false, 999.0)
+        }
+        let max_d: f64 = 0.0
+        for j in 0u64..got.len() {
+            let es = json_str(exp[j])
+            let ev = try { std.num.parse_f64(es)? } catch { std.Malformed { .. } => 0.0 }
+            let d = std.f64.abs(got[j].to_f64() - ev)
+            if d > max_d { max_d = d }
+            if d > 1e-6 {
+                print("feat mismatch ${name} ${label}[${j}]: got=${got[j]} want=${ev} diff=${d}\n")
+                return (false, max_d)
+            }
+        }
+        return (true, max_d)
+    }
+    (false, 999.0)
+}
+
+fn verify_features() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = try { std.sys.Fs.read_text("fixtures/body_parity.json")? } catch {
+        std.sys.IoError { .. } => { print("error: cannot read fixtures/body_parity.json\n"); return 1u8 }
+        std.Malformed { .. } => { print("error: malformed fixtures/body_parity.json\n"); return 1u8 }
+    }
+    let .Some(root) = core.parse_json_relaxed(raw) else {
+        print("error: invalid body_parity.json\n"); return 1u8
+    }
+    if root is core.JsonVal.Arr(cases) {
+        let passed: u64 = 0u64
+        let total = cases.len() * 2u64
+        let max_diff: f64 = 0.0
+        for ci in 0u64..cases.len() {
+            let c = cases[ci]
+            let name = c.get_text("name")
+            let html = c.get_text("html")
+            let want_n_s = match c.get("n") { .Some(nv) => json_str(nv), .None => "0" }
+            let want_n = try { std.num.parse_u64(want_n_s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+            for mi in 0u64..2u64 {
+                let mc = mi == 1u64
+                let (page, matrix) = core.body_matrix(html, mc)
+                let ok = true
+                if matrix.len() != want_n {
+                    print("feat n mismatch ${name} mc=${mc}: got=${matrix.len()} want=${want_n}\n")
+                    ok = false
+                }
+                if c.get("page") is .Some(pv) {
+                    let (pok, pd) = check_f32_vec(name, "page", page.view_of(), pv)
+                    if pd > max_diff { max_diff = pd }
+                    if !pok { ok = false }
+                }
+                let width: u64 = if mc { 473u64 } else { 467u64 }
+                if c.get("rows") is .Some(rv) {
+                    if rv is core.JsonVal.Arr(rlist) {
+                        for ri in 0u64..rlist.len() {
+                            let row = rlist[ri]
+                            let jis = match row.get("i") { .Some(iv) => json_str(iv), .None => "0" }
+                            let ji = try { std.num.parse_u64(jis)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+                            if row.get("features") is .Some(fv) {
+                                if fv is core.JsonVal.Arr(farr) {
+                                    let sub: Vec<core.JsonVal> = []
+                                    // Compare matrix[ji][0..width] vs farr[0..width]
+                                    if matrix.len() > ji && farr.len() >= width {
+                                        for col in 0u64..width {
+                                            let ev = try { std.num.parse_f64(json_str(farr[col]))? } catch { std.Malformed { .. } => 0.0 }
+                                            let d = std.f64.abs(matrix[ji][col].to_f64() - ev)
+                                            if d > max_diff { max_diff = d }
+                                            if d > 1e-6 {
+                                                print("feat mismatch ${name} mc=${mc} row=${ji}[${col}]: got=${matrix[ji][col]} want=${ev} diff=${d}\n")
+                                                ok = false
+                                                break
+                                            }
+                                        }
+                                    } else {
+                                        ok = false
+                                    }
+                                    let _ = sub
+                                }
+                            }
+                        }
+                    }
+                }
+                if ok { passed = passed + 1u64 }
+            }
+        }
+        print("features: ${passed}/${total} mode-pages within 1e-6 (max_abs_diff=${max_diff})\n")
+        if passed != total { return 1u8 }
+        return 0u8
+    }
+    1u8
+}
+
+fn load_weights(path: str) -> Option<core.WeightsBundle> needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => { print("error: cannot read ${path}\n"); return .None }
+    }
+    try { .Some(core.WeightsBundle.parse(raw.view_of())?) } catch {
+        core.ExtractError.InvalidCheckpoint | core.ExtractError.InvalidInput => {
+            print("error: invalid checkpoint ${path}\n")
+            .None
+        }
+    }
+}
+
+fn opt_json_str(v: core.JsonVal) -> Option<str> {
+    match v {
+        core.JsonVal.Text(s) => .Some(s.clone()),
+        core.JsonVal.Scalar(s) => if s == "null" { .None } else { .Some(s.clone()) },
+        _ => .None,
+    }
+}
+
+fn opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+fn opt_str_repr(a: Option<str>) -> str {
+    match a {
+        .Some(x) => "\"${x}\"",
+        .None => "null",
+    }
+}
+
+fn verify_body_parity() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(stock) = load_weights("weights/tiny.bin") else { return 1u8 }
+    let .Some(mc_w) = load_weights("weights/tiny-v10c-mc.bin") else { return 1u8 }
+    let raw = try { std.sys.Fs.read_text("fixtures/body_parity.json")? } catch {
+        std.sys.IoError { .. } => { print("error: cannot read fixtures/body_parity.json\n"); return 1u8 }
+        std.Malformed { .. } => { print("error: malformed fixtures/body_parity.json\n"); return 1u8 }
+    }
+    let .Some(root) = core.parse_json_relaxed(raw) else {
+        print("error: invalid body_parity.json\n"); return 1u8
+    }
+    if root is core.JsonVal.Arr(cases) {
+        let passed: u64 = 0u64
+        let total: u64 = 0u64
+        for ci in 0u64..cases.len() {
+            let c = cases[ci]
+            let name = c.get_text("name")
+            let html = c.get_text("html")
+            if c.get("outputs") is .Some(ov) {
+                if ov is core.JsonVal.Arr(outs) {
+                    for mi in 0u64..2u64 {
+                        let out = outs[mi]
+                        let is_mc = mi == 1u64
+                        let mode = if is_mc { core.ExtractMode.MainContent } else { core.ExtractMode.Article }
+                        let want_art = match out.get("isArticle") { .Some(v) => json_str(v) == "true", .None => false }
+                        let want_ids: Vec<u64> = []
+                        if out.get("bodyBlockIds") is .Some(idv) {
+                            if idv is core.JsonVal.Arr(iarr) {
+                                for k in 0u64..iarr.len() {
+                                    let iv = try { std.num.parse_u64(json_str(iarr[k]))? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+                                    want_ids.push(iv)
+                                }
+                            }
+                        }
+                        for fi in 0u64..2u64 {
+                            let fmt = if fi == 0u64 { core.OutputFormat.Text } else { core.OutputFormat.Markdown }
+                            let key = if fi == 0u64 { "bodyText" } else { "markdown" }
+                            let want_body: Option<str> = match out.get(key) { .Some(bv) => opt_json_str(bv), .None => .None }
+                            let opts = core.ExtractOptions { mode: mode, format: fmt, frontmatter: false }
+                            let res_opt: Option<core.FullExtractResult> = if is_mc {
+                                try { .Some(core.extract_with_weights(html, mc_w, .Some(stock), opts)?) } catch {
+                                    core.ExtractError.InvalidCheckpoint | core.ExtractError.InvalidInput => .None
+                                }
+                            } else {
+                                try { .Some(core.extract_with_weights(html, stock, .None, opts)?) } catch {
+                                    core.ExtractError.InvalidCheckpoint | core.ExtractError.InvalidInput => .None
+                                }
+                            }
+                            total = total + 1u64
+                            let .Some(res) = res_opt else {
+                                print("body_parity error ${name} mc=${is_mc} ${key}\n")
+                                continue
+                            }
+                            let ids_ok = res.indices.len() == want_ids.len()
+                            if ids_ok {
+                                for k in 0u64..want_ids.len() {
+                                    if res.indices[k] != want_ids[k] { ids_ok = false; break }
+                                }
+                            }
+                            let ok = res.is_article == want_art && ids_ok && opt_str_eq(res.body, want_body)
+                            if ok {
+                                passed = passed + 1u64
+                            } else {
+                                print("body_parity mismatch ${name} mc=${is_mc} ${key}: art=${res.is_article}/${want_art} ids_ok=${ids_ok} body_eq=${opt_str_eq(res.body, want_body)}\n")
+                                if !opt_str_eq(res.body, want_body) {
+                                    print("  got=${opt_str_repr(res.body)}\n  want=${opt_str_repr(want_body)}\n")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        print("body_parity: ${passed}/${total} exact matches\n")
+        if passed != total { return 1u8 }
+        return 0u8
+    }
+    1u8
+}
+
+fn vec_str_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn verify_e2e() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(stock) = load_weights("weights/tiny.bin") else { return 1u8 }
+    let .Some(mc_w) = load_weights("weights/tiny-v10c-mc.bin") else { return 1u8 }
+    let oracle_raw = try { std.sys.Fs.read_text("fixtures/e2e_js.json")? } catch {
+        std.sys.IoError { .. } => { print("error: cannot read fixtures/e2e_js.json\n"); return 1u8 }
+        std.Malformed { .. } => { print("error: malformed fixtures/e2e_js.json\n"); return 1u8 }
+    }
+    let tsv_raw = try { std.sys.Fs.read_text("fixtures/e2e.tsv")? } catch {
+        std.sys.IoError { .. } => { print("error: cannot read fixtures/e2e.tsv\n"); return 1u8 }
+        std.Malformed { .. } => { print("error: malformed fixtures/e2e.tsv\n"); return 1u8 }
+    }
+    let .Some(oracle) = core.parse_json_relaxed(oracle_raw) else {
+        print("error: invalid e2e_js.json\n"); return 1u8
+    }
+    let raw_lines = tsv_raw.split("\n")
+    let rows: Vec<str> = []
+    for i in 0u64..raw_lines.len() {
+        if !raw_lines[i].is_empty() { rows.push(raw_lines[i].clone()) }
+    }
+    let probes: Vec<str> = []
+    if oracle.get("probes") is .Some(pv) {
+        if pv is core.JsonVal.Arr(pa) {
+            for i in 0u64..pa.len() { probes.push(json_str(pa[i])) }
+        }
+    }
+    let all_ok = true
+    if oracle.get("outputs") is .Some(ov) {
+        if ov is core.JsonVal.Arr(outs) {
+            for mi in 0u64..2u64 {
+                let is_mc = mi == 1u64
+                let mode = if is_mc { core.ExtractMode.MainContent } else { core.ExtractMode.Article }
+                let mlabel = if is_mc { "MainContent" } else { "Article" }
+                let hits: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+                let extra: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+                for i in 0u64..outs.len() {
+                    let html = if i < rows.len() {
+                        let cols = rows[i].split("\t")
+                        if cols.len() >= 7u64 { cols[6].clone() } else { "" }
+                    } else {
+                        probes[i - rows.len()].clone()
+                    }
+                    if outs[i] is core.JsonVal.Arr(pair) {
+                        let js = pair[mi]
+                        let o_txt = core.ExtractOptions { mode: mode, format: core.OutputFormat.Text, frontmatter: false }
+                        let o_md = core.ExtractOptions { mode: mode, format: core.OutputFormat.Markdown, frontmatter: false }
+                        let out_opt: Option<core.FullExtractResult> = if is_mc {
+                            try { .Some(core.extract_with_weights(html, mc_w, .Some(stock), o_txt)?) } catch {
+                                core.ExtractError.InvalidCheckpoint | core.ExtractError.InvalidInput => .None
+                            }
+                        } else {
+                            try { .Some(core.extract_with_weights(html, stock, .None, o_txt)?) } catch {
+                                core.ExtractError.InvalidCheckpoint | core.ExtractError.InvalidInput => .None
+                            }
+                        }
+                        let md_opt: Option<core.FullExtractResult> = if is_mc {
+                            try { .Some(core.extract_with_weights(html, mc_w, .Some(stock), o_md)?) } catch {
+                                core.ExtractError.InvalidCheckpoint | core.ExtractError.InvalidInput => .None
+                            }
+                        } else {
+                            try { .Some(core.extract_with_weights(html, stock, .None, o_md)?) } catch {
+                                core.ExtractError.InvalidCheckpoint | core.ExtractError.InvalidInput => .None
+                            }
+                        }
+                        let .Some(out) = out_opt else { print("e2e error ${mlabel} row=${i}\n"); all_ok = false; continue }
+                        let .Some(md) = md_opt else { print("e2e md error ${mlabel} row=${i}\n"); all_ok = false; continue }
+                        let want_title: Option<str> = match js.get("title") { .Some(v) => opt_json_str(v), .None => .None }
+                        let want_date: Option<str> = match js.get("date") { .Some(v) => opt_json_str(v), .None => .None }
+                        let want_body: Option<str> = match js.get("body") { .Some(v) => opt_json_str(v), .None => .None }
+                        let want_md: Option<str> = match js.get("markdown") { .Some(v) => opt_json_str(v), .None => .None }
+                        let want_art = match js.get("isArticle") { .Some(v) => json_str(v) == "true", .None => false }
+                        let want_authors: Vec<str> = []
+                        if js.get("authors") is .Some(av) {
+                            if av is core.JsonVal.Arr(aa) {
+                                for ai in 0u64..aa.len() { want_authors.push(json_str(aa[ai])) }
+                            }
+                        }
+                        let checks: Vec<bool> = [
+                            opt_str_eq(out.title, want_title),
+                            vec_str_eq(out.authors.view_of(), want_authors.view_of()),
+                            opt_str_eq(out.date, want_date),
+                            opt_str_eq(out.body, want_body),
+                            out.is_article == want_art,
+                            opt_str_eq(md.body, want_md),
+                        ]
+                        let fnames: Vec<str> = ["title", "authors", "date", "body", "is_article", "markdown"]
+                        for k in 0u64..6u64 {
+                            if checks[k] {
+                                if i < rows.len() { hits[k] = hits[k] + 1u64 } else { extra[k] = extra[k] + 1u64 }
+                            } else {
+                                all_ok = false
+                                print("e2e mismatch ${mlabel} row=${i} ${fnames[k]}:\n")
+                                if k == 0u64 { print("  got=${opt_str_repr(out.title)} want=${opt_str_repr(want_title)}\n") }
+                                if k == 1u64 { print("  got=[${std.text.join(out.authors.clone(), ", ")}] want=[${std.text.join(want_authors.clone(), ", ")}]\n") }
+                                if k == 2u64 { print("  got=${opt_str_repr(out.date)} want=${opt_str_repr(want_date)}\n") }
+                                if k == 3u64 { print("  got=${opt_str_repr(out.body)}\n  want=${opt_str_repr(want_body)}\n") }
+                                if k == 4u64 { print("  got=${out.is_article} want=${want_art}\n") }
+                                if k == 5u64 { print("  got=${opt_str_repr(md.body)}\n  want=${opt_str_repr(want_md)}\n") }
+                            }
+                        }
+                    }
+                }
+                print("e2e ${mlabel}: title=${hits[0]}/16 authors=${hits[1]}/16 date=${hits[2]}/16 body=${hits[3]}/16 is_article=${hits[4]}/16 markdown=${hits[5]}/16\n")
+                print("e2e ${mlabel} supplemental: title=${extra[0]}/3 authors=${extra[1]}/3 date=${extra[2]}/3 body=${extra[3]}/3 is_article=${extra[4]}/3 markdown=${extra[5]}/3\n")
+            }
+        }
+    }
+    if all_ok { 0u8 } else { 1u8 }
+}
+
+fn verify_all() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let rc: u8 = 0u8
+    if verify_phase0() != 0u8 { rc = 1u8 }
+    if verify_blocks() != 0u8 { rc = 1u8 }
+    if verify_selection() != 0u8 { rc = 1u8 }
+    if verify_features() != 0u8 { rc = 1u8 }
+    if verify_body_parity() != 0u8 { rc = 1u8 }
+    if verify_e2e() != 0u8 { rc = 1u8 }
+    rc
+}
+
+fn run_bench() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let html = try { std.sys.Fs.read_text("examples/article.html")? } catch {
+        std.sys.IoError { .. } => { print("error: cannot read examples/article.html\n"); return 1u8 }
+        std.Malformed { .. } => { print("error: malformed examples/article.html\n"); return 1u8 }
+    }
+    let .Some(stock) = load_weights("weights/tiny.bin") else { return 1u8 }
+    let .Some(mc_w) = load_weights("weights/tiny-v10c-mc.bin") else { return 1u8 }
+    let opts = core.ExtractOptions { mode: core.ExtractMode.MainContent, format: core.OutputFormat.Text, frontmatter: false }
+    // Warmup
+    for _ in 0u64..10u64 {
+        let _ = try { core.extract_with_weights(html, mc_w, .Some(stock), opts)? } catch {
+            core.ExtractError.InvalidCheckpoint | core.ExtractError.InvalidInput => return 1u8
+        }
+    }
+    let samples: Vec<u64> = Vec.with_capacity(200u64)
+    for _ in 0u64..200u64 {
+        let t0 = std.sys.Clock.now()
+        let _ = try { core.extract_with_weights(html, mc_w, .Some(stock), opts)? } catch {
+            core.ExtractError.InvalidCheckpoint | core.ExtractError.InvalidInput => return 1u8
+        }
+        let t1 = std.sys.Clock.now()
+        samples.push(if t1 >= t0 { t1 - t0 } else { 0u64 })
+    }
+    samples.sort()
+    let p50_ms = samples[99u64].to_f64() / 1000000.0
+    let p95_ms = samples[189u64].to_f64() / 1000000.0
+    print("bench V10C article.html n=200 p50=${p50_ms} ms p95=${p95_ms} ms\n")
+    0u8
+}
+
+fn run_extract_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let mode = core.ExtractMode.MainContent
+    let fmt_json = false
+    let fmt = core.OutputFormat.Text
+    let frontmatter = false
+    let has_url = false
+    let url = ""
+    let has_weights = false
+    let weights_path = ""
+    let has_file = false
+    let file_path = ""
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--mode" && i + 1u64 < args.len() {
+            let m = args[i + 1u64]
+            if m == "article" { mode = core.ExtractMode.Article }
+            else if m == "main_content" || m == "main-content" { mode = core.ExtractMode.MainContent }
+            else { print("error: unknown mode ${m}\n"); return 1u8 }
+            i = i + 2u64
+        } else if a == "--format" && i + 1u64 < args.len() {
+            let f = args[i + 1u64]
+            if f == "text" { fmt = core.OutputFormat.Text; fmt_json = false }
+            else if f == "markdown" || f == "md" { fmt = core.OutputFormat.Markdown; fmt_json = false }
+            else if f == "json" { fmt_json = true }
+            else { print("error: unknown format ${f}\n"); return 1u8 }
+            i = i + 2u64
+        } else if a == "--frontmatter" {
+            frontmatter = true
+            i = i + 1u64
+        } else if a == "--url" && i + 1u64 < args.len() {
+            has_url = true
+            url = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--weights" && i + 1u64 < args.len() {
+            has_weights = true
+            weights_path = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--help" || a == "-h" {
+            print("Usage: blood-extract [file | -] [--mode main_content|article] [--format text|markdown|json] [--frontmatter] [--url URL] [--weights PATH]\n")
+            print("Subcommands: verify-all, verify-phase0, verify-blocks, verify-selection, verify-features, bench\n")
+            return 0u8
+        } else {
+            has_file = true
+            file_path = a.clone()
+            i = i + 1u64
+        }
+    }
+    let html = if !has_file || file_path == "-" {
+        let buf = try { std.sys.Stdio.read_all_bytes(10u64 * 1024u64 * 1024u64)? } catch {
+            std.sys.IoError { .. } => { print("error: stdin read failed\n"); return 1u8 }
+        }
+        try { buf.to_str()? } catch { std.Malformed { .. } => { print("error: invalid UTF-8 on stdin\n"); return 1u8 } }
+    } else {
+        try { std.sys.Fs.read_text(file_path)? } catch {
+            std.sys.IoError { .. } => { print("error: cannot read ${file_path}\n"); return 1u8 }
+            std.Malformed { .. } => { print("error: invalid UTF-8 in ${file_path}\n"); return 1u8 }
+        }
+    }
+    let .Some(stock) = load_weights("weights/tiny.bin") else { return 1u8 }
+    let w_path = if has_weights { weights_path } else if mode == core.ExtractMode.MainContent { "weights/tiny-v10c-mc.bin" } else { "weights/tiny.bin" }
+    let .Some(weights) = load_weights(w_path) else { return 1u8 }
+    let opts = core.ExtractOptions { mode: mode, format: fmt, frontmatter: frontmatter }
+    let url_opt: Option<str> = if has_url { .Some(url) } else { .None }
+    let res = try { core.extract_with_weights_url(html, weights, .Some(stock), opts, url_opt)? } catch {
+        core.ExtractError.InvalidCheckpoint => { print("error: invalid checkpoint\n"); return 1u8 }
+        core.ExtractError.InvalidInput => { print("error: invalid HTML input\n"); return 1u8 }
+    }
+    if fmt_json {
+        print("${std.json.encode(res)}\n")
+    } else {
+        let out = match res.body { .Some(s) => s, .None => "" }
+        print("${out}\n")
+    }
+    0u8
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.len() > 0u64 && args[0] == "verify-phase0" {
-            return verify_phase0()
+        if args.len() > 0u64 {
+            let cmd = args[0]
+            if cmd == "verify-all" { return verify_all() }
+            if cmd == "verify-phase0" { return verify_phase0() }
+            if cmd == "verify-blocks" { return verify_blocks() }
+            if cmd == "verify-selection" { return verify_selection() }
+            if cmd == "verify-features" { return verify_features() }
+            if cmd == "bench" { return run_bench() }
         }
-        print("blood-extract ${core.version()} (Phase 0 spike — run with: verify-phase0)\n")
-        0u8
+        run_extract_cli(args.view_of())
     }
 }

@@ -1,0 +1,427 @@
+namespace core;
+
+// Score filtering, duplicate suppression, peripheral edge trimming, and rendering
+// for extracted blocks. Exact port of WebSift selection.rs.
+
+pub struct SelectedResult {
+    body: Option<str>,
+    indices: Vec<u64>,
+}
+
+fn heading_level(tag: str) -> Option<u8> {
+    if tag.len() == 2u64 && tag.byte(0u64) == 104u8 {
+        let d = tag.byte(1u64)
+        if d >= 49u8 && d <= 54u8 {
+            return .Some(d - 48u8)
+        }
+    }
+    .None
+}
+
+fn is_invalid_scores(scores: [f64], expected: u64) -> bool {
+    if scores.len() != expected { return true }
+    for i in 0u64..scores.len() {
+        if !std.f64.is_finite(scores[i]) { return true }
+    }
+    false
+}
+
+/// Return block indices in document order. Score slices must align with `b`.
+pub fn choose_blocks(
+    b: [Block],
+    p: [f64],
+    cut: f64,
+    span: Option<[f64]>,
+    mode: ExtractMode,
+) -> Vec<u64> fails { ExtractError } {
+    if !std.f64.is_finite(cut) || is_invalid_scores(p, b.len()) {
+        fail ExtractError.InvalidInput
+    }
+    if span is .Some(sp) {
+        if is_invalid_scores(sp, b.len()) {
+            fail ExtractError.InvalidInput
+        }
+    }
+    let main = mode == ExtractMode.MainContent
+    let out: Vec<u64> = []
+    for i in 0u64..b.len() {
+        let v = b[i]
+        let has_last = !out.is_empty()
+        let last: u64 = if has_last { out[out.len() - 1u64] } else { 0u64 }
+        let has_sup = span is .Some(_)
+        let sup: f64 = match span {
+            .Some(sp) => sp[i],
+            .None => 0.0,
+        }
+        // A selected subheading can anchor the next table in a series.
+        if v.tag == "table" && has_last && last + 1u64 == i {
+            let prev_is_sub = match heading_level(b[last].tag) {
+                .Some(lv) => lv >= 2u8 && lv <= 6u8,
+                .None => false,
+            }
+            let prev2_tbl = i >= 2u64 && b[i - 2u64].tag == "table"
+            let next2_tbl = i + 2u64 < b.len() && b[i + 2u64].tag == "table"
+            if prev_is_sub && (prev2_tbl || next2_tbl)
+                && v.word_count >= 40u64
+                && v.link_word_count.to_f64() < 0.1 * v.word_count.to_f64()
+                && !v.context.is_hidden
+                && p[i] > 0.1
+                && has_sup && sup >= 0.45
+            {
+                out.push(i)
+                continue
+            }
+        }
+        if p[i] < cut && !(has_sup && sup > 0.95 && p[i] > 0.42) {
+            continue
+        }
+        if has_sup && sup < 0.5 && p[i] < 0.82 {
+            continue
+        }
+        if !main && has_last && i - last > 16u64 && p[i] < 0.72 {
+            continue
+        }
+        if !v.context.in_article
+            && has_ext_flag(v.context, "author")
+            && v.tag == "p"
+            && v.word_count > 12u64
+            && p[i] < 0.86
+        {
+            continue
+        }
+        if !main && v.link_word_count == v.word_count && v.tag == "p" && v.teaser && v.link_word_count > 0u64 {
+            continue
+        }
+        out.push(i)
+    }
+    if out.is_empty() {
+        for i in 0u64..b.len() {
+            let v = b[i]
+            if v.word_count >= 100u64
+                && v.link_word_count.to_f64() < 0.25 * v.word_count.to_f64()
+                && v.context.in_article
+                && v.context.flags.chrome == 0u32
+            {
+                return [i]
+            }
+        }
+        return []
+    }
+    let prose: Vec<u64> = []
+    let prose_words: u64 = 0u64
+    for oi in 0u64..out.len() {
+        let i = out[oi]
+        let ctx = b[i].context
+        if (main || !has_chrome_flag(ctx, "comment")) && !has_chrome_flag(ctx, "related") {
+            prose.push(i)
+            prose_words = prose_words + b[i].word_count
+        }
+    }
+    if prose_words >= 100u64 {
+        out = move prose
+    }
+    let repeated = remove_repeated_runs(b, out.view_of())
+    let deduped = collapse_copies(b, repeated.view_of())
+    trim_peripheral_edges(b, deduped.view_of(), p)
+}
+
+fn is_peripheral(blocks: [Block], i: u64, anchor: u64) -> bool {
+    let b = blocks[i]
+    let c = b.context
+    if c.in_nav || c.in_footer || c.in_aside
+        || has_chrome_flag(c, "footer")
+        || has_chrome_flag(c, "sidebar")
+        || has_chrome_flag(c, "menu")
+        || has_chrome_flag(c, "related")
+    {
+        return true
+    }
+    b.tag == "table"
+        && !c.in_article
+        && b.parent_id != blocks[anchor].parent_id
+        && b.link_count >= 3u64
+        && b.link_word_count * 2u64 >= b.word_count
+        && !b.table_semantics
+}
+
+fn is_core_anchor_tag(tag: str) -> bool {
+    tag == "p" || tag == "div" || tag == "#inline" || tag == "blockquote"
+}
+
+fn trim_peripheral_edges(blocks: [Block], selected: [u64], scores: [f64]) -> Vec<u64> {
+    let has_first = false
+    let first: u64 = 0u64
+    let last: u64 = 0u64
+    let words: u64 = 0u64
+    for si in 0u64..selected.len() {
+        let i = selected[si]
+        let b = blocks[i]
+        if b.word_count < 15u64
+            || b.link_word_count * 4u64 >= b.word_count
+            || b.context.flags.chrome != 0u32
+            || b.context.is_hidden
+        {
+            continue
+        }
+        if b.tag == "table" {
+            if b.word_count < 80u64 || scores[i] < 0.7 {
+                continue
+            }
+        } else if !is_core_anchor_tag(b.tag) || scores[i] < 0.85 {
+            continue
+        }
+        if !has_first {
+            first = i
+            has_first = true
+        }
+        last = i
+        let non_link = if b.word_count >= b.link_word_count { b.word_count - b.link_word_count } else { 0u64 }
+        words = words + non_link
+    }
+    if !has_first || words < 80u64 {
+        let copy: Vec<u64> = []
+        for si in 0u64..selected.len() { copy.push(selected[si]) }
+        return copy
+    }
+    let lo: u64 = 0u64
+    let hi = selected.len()
+    while lo < hi && selected[lo] < first && is_peripheral(blocks, selected[lo], first) {
+        lo = lo + 1u64
+    }
+    while hi > lo && selected[hi - 1u64] > last && is_peripheral(blocks, selected[hi - 1u64], last) {
+        hi = hi - 1u64
+    }
+    let res: Vec<u64> = []
+    for k in lo..hi {
+        res.push(selected[k])
+    }
+    res
+}
+
+fn remove_repeated_runs(b: [Block], indices: [u64]) -> Vec<u64> {
+    let seen: std.Map<str, u64> = std.Map.new()
+    let kept: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < indices.len() {
+        let v = b[indices[i]]
+        if seen.lookup_str(v.text) is .Some(prev) {
+            if !v.text.is_empty() && v.word_count >= 3u64 {
+                let n: u64 = 0u64
+                let words: u64 = 0u64
+                while n < 256u64 && i + n < indices.len() && prev + n < i
+                    && b[indices[i + n]].text == b[indices[prev + n]].text
+                {
+                    words = words + b[indices[i + n]].word_count
+                    n = n + 1u64
+                }
+                if n >= 3u64 && words >= 35u64 {
+                    i = i + n
+                    continue
+                }
+            }
+        }
+        let _ = seen.put(v.text.clone(), i)
+        kept.push(indices[i])
+        i = i + 1u64
+    }
+    kept
+}
+
+fn same_heading_copy(b: [Block], j: u64, heading_text: str, body_text: str) -> bool {
+    j > 0u64 && j < b.len() && b[j].text == body_text && b[j - 1u64].text == heading_text
+}
+
+fn collapse_copies(b: [Block], indices: [u64]) -> Vec<u64> {
+    let result: Vec<u64> = []
+    for ii in 0u64..indices.len() {
+        let i = indices[ii]
+        let v = b[i]
+        if i > 0u64 && v.tag == "p" && v.word_count >= 8u64 {
+            let heading = b[i - 1u64]
+            let h_is_head = heading.tag == "div" || heading_level(heading.tag) is .Some(_)
+            if !heading.context.is_hidden && heading.link_word_count == 0u64 && heading.word_count <= 12u64 && h_is_head {
+                let selected = !result.is_empty() && result[result.len() - 1u64] == i - 1u64
+                let has_prev = if selected { result.len() >= 2u64 } else { !result.is_empty() }
+                let prev_idx: u64 = if has_prev {
+                    let pos = if selected { result.len() - 2u64 } else { result.len() - 1u64 }
+                    result[pos]
+                } else {
+                    0u64
+                }
+                if has_prev && i >= prev_idx && (i - prev_idx == 2u64 || i - prev_idx == 3u64)
+                    && same_heading_copy(b, prev_idx, heading.text, v.text)
+                {
+                    if selected {
+                        let _ = result.pop() catch { std.NotFound { .. } => 0u64 }
+                    }
+                    continue
+                }
+                if !selected && (same_heading_copy(b, i + 2u64, heading.text, v.text)
+                    || same_heading_copy(b, i + 3u64, heading.text, v.text))
+                {
+                    result.push(i - 1u64)
+                }
+            }
+        }
+        result.push(i)
+    }
+    result
+}
+
+/// Render uniform tables without the classifier's repeated column labels.
+pub fn body_text_of(v: Block) -> str {
+    if v.tag == "table" && v.text.starts_with("- ") && v.text.contains("\n  - ") {
+        let lines: Vec<str> = []
+        for ri in 0u64..v.rows.len() {
+            if !v.rows[ri].is_empty() {
+                lines.push(std.text.join(v.rows[ri].clone(), " | "))
+            }
+        }
+        let text = std.text.join(lines, "\n")
+        if !text.is_empty() {
+            return text
+        }
+    }
+    v.text.clone()
+}
+
+fn replace_pipe(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 124u8 {
+            out.push_byte(92u8)
+            out.push_byte(124u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+fn replace_nl_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 10u8 {
+            out.push_str("\n> ")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+fn markdown_table(v: Block) -> str {
+    if v.rows.is_empty() {
+        return body_text_of(v)
+    }
+    let width: u64 = 0u64
+    for i in 0u64..v.rows.len() {
+        if v.rows[i].len() > width {
+            width = v.rows[i].len()
+        }
+    }
+    let lines: Vec<str> = []
+    for i in 0u64..v.rows.len() {
+        let cells: Vec<str> = []
+        for k in 0u64..width {
+            if k < v.rows[i].len() {
+                cells.push(replace_pipe(v.rows[i][k]))
+            } else {
+                cells.push("")
+            }
+        }
+        lines.push("| ${std.text.join(cells, " | ")} |")
+        if i == 0u64 {
+            let dashes: Vec<str> = []
+            for _ in 0u64..width {
+                dashes.push("---")
+            }
+            lines.push("| ${std.text.join(dashes, " | ")} |")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+fn markdown_inline(v: Block) -> str {
+    let norm = std.bytes.Bytes.with_capacity(v.md_inline.len())
+    let prev_space = false
+    for i in 0u64..v.md_inline.len() {
+        let b = v.md_inline.byte(i)
+        if b == 32u8 || b == 9u8 {
+            if !prev_space {
+                norm.push_byte(32u8)
+                prev_space = true
+            }
+        } else {
+            norm.push_byte(b)
+            prev_space = false
+        }
+    }
+    let ns = norm.into_str_lossy()
+    let txt = trim_js(ns)
+    if txt.is_empty() {
+        txt = v.text.clone()
+    }
+    if v.tag == "li" {
+        return "- ${txt}"
+    }
+    if v.tag == "blockquote" {
+        return "> ${replace_nl_quote(txt)}"
+    }
+    match heading_level(v.tag) {
+        .Some(n) => {
+            let hashes = std.bytes.Bytes.with_capacity(n.to_u64() + 1u64)
+            for _ in 0u8..n { hashes.push_byte(35u8) }
+            hashes.push_byte(32u8)
+            let pfx = try { hashes.to_str()? } catch { std.Malformed { .. } => "# " }
+            "${pfx}${txt}"
+        }
+        .None => txt,
+    }
+}
+
+/// Render selected blocks in the supplied order, skipping missing or empty blocks.
+pub fn render_markdown(blocks: [Block], indices: [u64]) -> Option<str> {
+    let parts: Vec<str> = []
+    for ii in 0u64..indices.len() {
+        let i = indices[ii]
+        if i >= blocks.len() { continue }
+        let v = blocks[i]
+        if v.text.is_empty() { continue }
+        if v.tag == "pre" {
+            parts.push("```\n${v.text}\n```")
+        } else if v.tag == "table" {
+            parts.push(markdown_table(v))
+        } else {
+            parts.push(markdown_inline(v))
+        }
+    }
+    let joined = std.text.join(parts, "\n\n")
+    let text = trim_js(joined)
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+pub fn extract_scored(
+    blocks: [Block],
+    probs: [f64],
+    threshold: f64,
+    span: Option<[f64]>,
+    options: ExtractOptions,
+) -> SelectedResult fails { ExtractError } {
+    let indices = choose_blocks(blocks, probs, threshold, span, options.mode)?
+    let body: Option<str> = match options.format {
+        OutputFormat.Markdown => render_markdown(blocks, indices.view_of()),
+        OutputFormat.Text => {
+            let parts: Vec<str> = []
+            for ii in 0u64..indices.len() {
+                parts.push(body_text_of(blocks[indices[ii]]))
+            }
+            let joined = std.text.join(parts, "\n\n")
+            let t = trim_js(joined)
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+    }
+    SelectedResult { body: move body, indices: move indices }
+}

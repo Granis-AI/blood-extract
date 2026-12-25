@@ -1,0 +1,458 @@
+namespace core;
+
+// Structured page metadata extraction (<title>, OG, Twitter, <meta>, and JSON-LD
+// with @graph / @id resolution). Matches WebSift metadata.rs.
+
+pub struct Credit {
+    name: str,
+    person: bool,
+    org: bool,
+    url: bool,
+}
+
+pub struct LdArticle {
+    credits: Vec<Credit>,
+    article: bool,
+    head: bool,
+    headline: str,
+    author: str,
+    published: str,
+    other_date: str,
+    url: str,
+    body: str,
+}
+
+pub struct Metadata {
+    title: str,
+    og: str,
+    twitter: str,
+    canonical: str,
+    author: str,
+    date: Option<str>,
+    published: bool,
+    og_article: bool,
+    articles: Vec<LdArticle>,
+}
+
+fn clean_meta(s: str) -> str {
+    collapse_ws_unicode(decode_entities(s))
+}
+
+fn rsplit_once_str(s: str, sep: str) -> Option<(str, str)> {
+    let sb = std.bytes.of_str(s)
+    let sv = sb.view_of()
+    let nb = sep.len()
+    if sv.len() < nb || nb == 0u64 { return .None }
+    let i = sv.len() - nb + 1u64
+    while i > 0u64 {
+        i = i - 1u64
+        let ok = for k in 0u64..nb {
+            if sv[i + k] != sep.byte(k) { break false }
+        } else {
+            true
+        }
+        if ok {
+            let lb = std.bytes.Bytes.with_capacity(i)
+            lb.push_bytes(sv[0u64..i])
+            let rb = std.bytes.Bytes.with_capacity(sv.len() - i - nb)
+            rb.push_bytes(sv[(i + nb)..sv.len()])
+            let left = try { lb.to_str()? } catch { std.Malformed { .. } => return .None }
+            let right = try { rb.to_str()? } catch { std.Malformed { .. } => return .None }
+            return .Some((move left, move right))
+        }
+    }
+    .None
+}
+
+fn strip_cjk_underscore(s: str) -> Option<str> {
+    let bytes = std.bytes.of_str(s)
+    let bv = bytes.view_of()
+    let starts: Vec<u64> = []
+    let cps: Vec<u32> = []
+    let pos: u64 = 0u64
+    while pos < bv.len() {
+        let (c, step) = decode_utf8_at(bv, pos)
+        if step == 0u64 { break }
+        starts.push(pos)
+        cps.push(c)
+        pos = pos + step
+    }
+    if cps.len() < 3u64 { return .None }
+    let parts: Vec<str> = []
+    let p_start: u64 = 0u64
+    for k in 1u64..(cps.len() - 1u64) {
+        if cps[k] == 95u32 && is_han(cps[k - 1u64]) && is_han(cps[k + 1u64]) {
+            let buf = std.bytes.Bytes.with_capacity(starts[k] - p_start)
+            buf.push_bytes(bv[p_start..starts[k]])
+            let seg = (buf.into_str_lossy()).trim()
+            parts.push(move seg)
+            p_start = starts[k] + 1u64
+        }
+    }
+    if parts.is_empty() { return .None }
+    let tbuf = std.bytes.Bytes.with_capacity(bv.len() - p_start)
+    tbuf.push_bytes(bv[p_start..bv.len()])
+    let tail_seg = (tbuf.into_str_lossy()).trim()
+    parts.push(move tail_seg)
+    if utf16_len(parts[0]) < 6u64 { return .None }
+    for i in 1u64..parts.len() {
+        let n = utf16_len(parts[i])
+        if n < 1u64 || n > 16u64 { return .None }
+    }
+    .Some(parts[0].clone())
+}
+
+fn strip_site(s: str, site: str) -> str {
+    let seps: Vec<str> = [" | ", " :: ", " » ", " · ", " • ", " — ", " – ", " - "]
+    let site_lo = std.text.ascii_lower_str(site)
+    for si in 0u64..seps.len() {
+        let sep = seps[si]
+        if rsplit_once_str(s, sep) is .Some((a, b)) {
+            if !site.is_empty() && std.text.ascii_lower_str(a) == site_lo {
+                return b
+            }
+            if (!site.is_empty() && std.text.ascii_lower_str(b) == site_lo)
+                || (count_ws_words(b) <= 4u64 && a.len() > b.len() && (sep == " | " || a.len() > 2u64 * b.len()))
+            {
+                return a
+            }
+        }
+    }
+    strip_cjk_underscore(s) ?? s.clone()
+}
+
+fn is_article_schema_type(t: str) -> bool {
+    t == "Article" || t == "BlogPosting" || t == "NewsArticle" || t == "TechArticle"
+        || t == "SocialMediaPosting" || t == "ScholarlyArticle" || t == "Report"
+        || t == "OpinionNewsArticle" || t == "AnalysisNewsArticle"
+        || t == "AdvertiserContentArticle" || t == "SatiricalArticle"
+        || t == "AskPublicNewsArticle" || t == "BackgroundNewsArticle"
+        || t == "ReportageNewsArticle" || t == "ReviewNewsArticle"
+        || t == "LiveBlogPosting" || t == "DiscussionForumPosting" || t == "Posting"
+}
+
+fn is_webpage_schema_type(t: str) -> bool {
+    t == "WebPage" || t == "ItemPage" || t == "CollectionPage"
+}
+
+fn last_path_segment(s: str) -> str {
+    let sb = std.bytes.of_str(s)
+    let sv = sb.view_of()
+    let i = sv.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if sv[i] == 47u8 {
+            let buf = std.bytes.Bytes.with_capacity(sv.len() - i - 1u64)
+            buf.push_bytes(sv[(i + 1u64)..sv.len()])
+            return try { buf.to_str()? } catch { std.Malformed { .. } => s.clone() }
+        }
+    }
+    s.clone()
+}
+
+struct IdEntry {
+    id: str,
+    name: str,
+    given: str,
+    family: str,
+    ty: str,
+    url: str,
+}
+
+fn collect_id_entries(v: JsonVal, mut ids: Vec<IdEntry>, depth: u64) {
+    if depth > 25u64 { return }
+    match v {
+        .Arr(items) => {
+            for i in 0u64..items.len() {
+                collect_id_entries(items[i], mut ids, depth + 1u64)
+            }
+        }
+        .Obj(fields) => {
+            let id = v.get_text("@id")
+            if !id.is_empty() && fields.len() > 1u64 {
+                ids.push(IdEntry {
+                    id: move id,
+                    name: v.get_text("name"),
+                    given: v.get_text("givenName"),
+                    family: v.get_text("familyName"),
+                    ty: v.get_text("@type"),
+                    url: v.get_text("url"),
+                })
+            }
+            for i in 0u64..fields.len() {
+                collect_id_entries(fields[i].1, mut ids, depth + 1u64)
+            }
+        }
+        .Null | .Text(_) | .Scalar(_) => (),
+    }
+}
+
+fn find_id_entry(ids: [IdEntry], id: str) -> Option<view IdEntry> {
+    let i = ids.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if ids[i].id == id {
+            return .Some(ids[i])
+        }
+    }
+    .None
+}
+
+fn extract_credit_from_val(v: JsonVal, ids: [IdEntry], mut out: Vec<Credit>) {
+    let id_ref = v.get_text("@id")
+    let raw_name = ""
+    let ty = ""
+    let url = ""
+    if !id_ref.is_empty() && find_id_entry(ids, id_ref) is .Some(ent) {
+        raw_name = ent.name.clone()
+        if raw_name.is_empty() && (!ent.given.is_empty() || !ent.family.is_empty()) {
+            raw_name = "${ent.given} ${ent.family}"
+        }
+        ty = ent.ty.clone()
+        url = ent.url.clone()
+    } else {
+        raw_name = v.as_text()
+        if raw_name.is_empty() { raw_name = v.get_text("name") }
+        if raw_name.is_empty() {
+            let g = v.get_text("givenName")
+            let f = v.get_text("familyName")
+            if !g.is_empty() || !f.is_empty() { raw_name = "${g} ${f}" }
+        }
+        ty = v.get_text("@type")
+        url = v.get_text("url")
+    }
+    let author = clean_meta(raw_name)
+    if !author.is_empty() {
+        out.push(Credit {
+            name: move author,
+            person: ty == "Person",
+            org: ty == "Organization",
+            url: !url.is_empty(),
+        })
+    }
+}
+
+fn collect_credits(v: JsonVal, field: str, ids: [IdEntry], mut out: Vec<Credit>) {
+    let .Some(fv) = v.get(field) else { return }
+    match fv {
+        .Arr(items) => {
+            for i in 0u64..items.len() {
+                extract_credit_from_val(items[i], ids, mut out)
+            }
+        }
+        .Obj(_) | .Text(_) | .Scalar(_) | .Null => extract_credit_from_val(fv, ids, mut out),
+    }
+}
+
+priv fn collect_ld_articles(v: JsonVal, head: bool, ids: [IdEntry], mut out: Vec<LdArticle>, eligible: bool, depth: u64) {
+    if depth > 25u64 { return }
+    match v {
+        .Arr(items) => {
+            for i in 0u64..items.len() {
+                collect_ld_articles(items[i], head, ids, mut out, eligible, depth + 1u64)
+            }
+        }
+        .Obj(fields) => {
+            if eligible {
+                let is_art = false
+                let is_page = false
+                if v.get("@type") is .Some(tv) {
+                    match tv {
+                        .Arr(ts) => {
+                            for i in 0u64..ts.len() {
+                                let seg = last_path_segment(ts[i].as_text())
+                                if is_article_schema_type(seg) { is_art = true }
+                                if is_webpage_schema_type(seg) { is_page = true }
+                            }
+                        }
+                        .Text(s) => {
+                            let s_owned = s.clone()
+                            let seg = last_path_segment(s_owned)
+                            if is_article_schema_type(seg) { is_art = true }
+                            if is_webpage_schema_type(seg) { is_page = true }
+                        }
+                        .Null | .Obj(_) | .Scalar(_) => (),
+                    }
+                }
+                if is_art || is_page {
+                    let credits: Vec<Credit> = []
+                    collect_credits(v, "author", ids, mut credits)
+                    collect_credits(v, "creator", ids, mut credits)
+                    let headline = clean_meta(v.get_text("headline"))
+                    let published = clean_meta(v.get_text("datePublished"))
+                    let dc = clean_meta(v.get_text("dateCreated"))
+                    let dm = clean_meta(v.get_text("dateModified"))
+                    let other_date = if !dc.is_empty() { move dc } else { move dm }
+                    let u = clean_meta(v.get_text("url"))
+                    if u.is_empty() {
+                        if v.get("url") is .Some(uv) { u = clean_meta(uv.get_text("@id")) }
+                    }
+                    if u.is_empty() { u = clean_meta(v.get_text("mainEntityOfPage")) }
+                    if u.is_empty() {
+                        if v.get("mainEntityOfPage") is .Some(mv) { u = clean_meta(mv.get_text("@id")) }
+                    }
+                    let author = if credits.is_empty() { "" } else { credits[0].name.clone() }
+                    let body = v.get_text("articleBody")
+                    if is_art || !headline.is_empty() || !author.is_empty() || !published.is_empty() || !other_date.is_empty() {
+                        out.push(LdArticle {
+                            credits: move credits,
+                            article: is_art,
+                            head: head,
+                            headline: move headline,
+                            author: move author,
+                            published: move published,
+                            other_date: move other_date,
+                            url: move u,
+                            body: move body,
+                        })
+                    }
+                }
+            }
+            for i in 0u64..fields.len() {
+                let k = fields[i].0
+                let sub_ok = eligible && k != "author" && k != "creator" && k != "publisher" && k != "image" && k != "logo"
+                collect_ld_articles(fields[i].1, head, ids, mut out, sub_ok, depth + 1u64)
+            }
+        }
+        .Null | .Text(_) | .Scalar(_) => (),
+    }
+}
+
+pub fn extract_metadata(doc: Document) -> Metadata {
+    let d = doc.nodes.view_of()
+    let title = ""
+    let og = ""
+    let og_site = ""
+    let og_type = ""
+    let twitter = ""
+    let canonical = ""
+    let author = ""
+    let date: Option<str> = .None
+    let modified: Option<str> = .None
+    let published = false
+    let head = true
+    let ld_raw: Vec<(bool, JsonVal)> = []
+
+    for idx in 0u64..d.len() {
+        let t = d[idx].tag.clone()
+        if t == "body" {
+            head = false
+        } else if t == "title" && title.is_empty() {
+            let raw = ""
+            let kids = d[idx].children.view_of()
+            for ki in 0u64..kids.len() { raw.push(d[kids[ki]].text) }
+            title = clean_meta(raw)
+        } else if t == "link" && canonical.is_empty() {
+            let rels = split_ws_unicode(std.text.ascii_lower_str(d[idx].attr("rel")))
+            if rels.contains("canonical") {
+                canonical = d[idx].attr("href").trim()
+            }
+        } else if t == "script" && std.text.ascii_lower_str(d[idx].attr("type")).contains("ld+json") {
+            let raw = ""
+            let kids = d[idx].children.view_of()
+            for ki in 0u64..kids.len() { raw.push(d[kids[ki]].text) }
+            let s = raw.trim()
+            if s.starts_with("<!--") && s.ends_with("-->") && s.len() >= 7u64 {
+                let sb = std.bytes.of_str(s)
+                let nb = std.bytes.Bytes.with_capacity(sb.len() - 7u64)
+                nb.push_bytes(sb.view_of()[4u64..(sb.len() - 3u64)])
+                s = try { nb.to_str()? } catch { std.Malformed { .. } => s }
+            }
+            if s.starts_with("<![CDATA[") && s.ends_with("]]>") && s.len() >= 12u64 {
+                let sb = std.bytes.of_str(s)
+                let nb = std.bytes.Bytes.with_capacity(sb.len() - 12u64)
+                nb.push_bytes(sb.view_of()[9u64..(sb.len() - 3u64)])
+                s = try { nb.to_str()? } catch { std.Malformed { .. } => s }
+            }
+            if parse_json_relaxed(s) is .Some(v) {
+                ld_raw.push((head, move v))
+            } else if parse_json_relaxed(decode_entities(s)) is .Some(v2) {
+                ld_raw.push((head, move v2))
+            }
+        } else if t == "meta" {
+            let val = clean_meta(d[idx].attr("content"))
+            if val.is_empty() { continue }
+            let attr_keys: Vec<str> = ["name", "property", "itemprop", "http-equiv"]
+            for ai in 0u64..attr_keys.len() {
+                let key = std.text.ascii_lower_str(d[idx].attr(attr_keys[ai]).trim())
+                if key.is_empty() { continue }
+                if (key == "author" || key == "authors" || key == "article:author" || key == "dc.creator"
+                    || key == "dcterms.creator" || key == "parsely-author" || key == "sailthru.author"
+                    || key == "citation_author" || key == "creator")
+                    && author.is_empty() && !val.starts_with("/") && !val.contains("://")
+                {
+                    author = val.clone()
+                } else if key == "article:published_time" || key == "article:published"
+                    || key == "og:published_time" || key == "datepublished" || key == "publishdate"
+                    || key == "publish_date" || key == "pubdate" || key == "firstpublishedtime"
+                    || key == "dc.date" || key == "dc.date.issued" || key == "dcterms.created"
+                    || key == "dcterms.issued" || key == "datecreated" || key == "published_at"
+                    || key == "parsely-pub-date" || key == "sailthru.date"
+                    || key == "citation_publication_date" || key == "citation_online_date"
+                {
+                    published = true
+                    if date is .None { date = normalize_date(val) }
+                } else if key == "article:modified_time" || key == "article:modified"
+                    || key == "datemodified" || key == "og:updated_time" || key == "og:modified_time"
+                    || key == "last-modified" || key == "lastmodifiedtime"
+                    || key == "dcterms.modified" || key == "revised"
+                {
+                    if modified is .None { modified = normalize_date(val) }
+                } else if key == "og:title" && og.is_empty() { og = val.clone() }
+                else if key == "og:site_name" && og_site.is_empty() { og_site = val.clone() }
+                else if key == "og:type" && og_type.is_empty() { og_type = val.clone() }
+                else if key == "twitter:title" && twitter.is_empty() { twitter = val.clone() }
+            }
+        }
+    }
+
+    let ids: Vec<IdEntry> = []
+    for i in 0u64..ld_raw.len() {
+        collect_id_entries(ld_raw[i].1, mut ids, 0u64)
+    }
+    let articles: Vec<LdArticle> = []
+    for i in 0u64..ld_raw.len() {
+        collect_ld_articles(ld_raw[i].1, ld_raw[i].0, ids.view_of(), mut articles, true, 0u64)
+    }
+    title = strip_site(title, og_site)
+    let ogt = std.text.ascii_lower_str(og_type)
+    let og_article = ogt == "article" || ogt == "blog" || ogt == "news" || ogt == "blogposting" || ogt == "newsarticle"
+    if author.is_empty() {
+        for i in 0u64..articles.len() {
+            if !articles[i].author.is_empty() {
+                author = articles[i].author.clone()
+                break
+            }
+        }
+    }
+    if date is .None {
+        for i in 0u64..articles.len() {
+            if normalize_date(articles[i].published) is .Some(iso) {
+                date = .Some(move iso)
+                break
+            }
+        }
+    }
+    if date is .None {
+        for i in 0u64..articles.len() {
+            if normalize_date(articles[i].other_date) is .Some(iso) {
+                date = .Some(move iso)
+                break
+            }
+        }
+    }
+    if date is .None {
+        date = modified
+    }
+    Metadata {
+        title: move title,
+        og: move og,
+        twitter: move twitter,
+        canonical: move canonical,
+        author: move author,
+        date: move date,
+        published: published,
+        og_article: og_article,
+        articles: move articles,
+    }
+}

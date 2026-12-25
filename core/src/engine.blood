@@ -1,0 +1,324 @@
+namespace core;
+
+// End-to-end extraction engine matching WebSift engine.rs.
+// Strictly caps: [] — weights and stock fallback are passed explicitly by callers.
+
+fn has_valid_tag(html: str) -> bool {
+    let b = std.bytes.of_str(html)
+    let bv = b.view_of()
+    let len = bv.len()
+    let i: u64 = 0u64
+    while i < len {
+        if bv[i] == 60u8 {
+            if i + 1u64 < len {
+                let nb = bv[i + 1u64]
+                if (nb >= 65u8 && nb <= 90u8) || (nb >= 97u8 && nb <= 122u8) {
+                    for j in (i + 2u64)..len {
+                        if bv[j] == 62u8 { return true }
+                        if bv[j] == 60u8 { break }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+struct EngineScores {
+    page: f64,
+    base: Vec<f32>,
+    probs: Vec<f64>,
+    span: Vec<f64>,
+}
+
+fn score_engine(x: FeatureInput, w: WeightsBundle) -> EngineScores fails { ExtractError } {
+    let mc = w.version == Version.V10C
+    let width: u64 = if mc { 473u64 } else { 467u64 }
+    let base: Vec<f32> = Vec.with_capacity(x.rows.len())
+    for i in 0u64..x.rows.len() {
+        let r = x.rows[i].view_of()
+        base.push(score_forest(w.forest(Head.Body), r[0u64..width])?)
+    }
+    let edges = build_edges(base.view_of(), x.rows.view_of())
+    let span: Vec<f64> = Vec.with_capacity(edges.len())
+    let probs: Vec<f64> = Vec.with_capacity(base.len())
+    for i in 0u64..edges.len() {
+        span.push(score_forest(w.forest(Head.Edge), edges[i].view_of())?.to_f64())
+        probs.push(base[i].to_f64())
+    }
+    let words: u64 = 0u64
+    let chars: u64 = 0u64
+    for i in 0u64..x.blocks.len() {
+        if base[i] >= w.limits.body_block {
+            words = words + x.blocks[i].word_count
+            chars = chars + utf16_len(x.blocks[i].text)
+        }
+    }
+    let brief = words <= 420u64 && chars <= 2400u64
+    let row469 = make_zero_f32(469u64)
+    for i in 0u64..x.blocks.len() {
+        let b = x.blocks[i]
+        let is_table = b.tag == "table"
+        if is_table {
+            if b.context.is_hidden || b.word_count < 12u64 || b.link_word_count * 5u64 > b.word_count || span[i] < 0.65 {
+                continue
+            }
+        } else if !brief {
+            continue
+        }
+        row469[0] = base[i]
+        row469[1] = span[i].to_f32()
+        for k in 0u64..467u64 { row469[2u64 + k] = x.rows[i][k] }
+        if is_table {
+            let p = score_forest(w.forest(Head.Table), row469.view_of())?.to_f64()
+            if p >= 0.85 && p > probs[i] { probs[i] = p }
+        } else {
+            let bp = score_forest(w.forest(Head.Brief), row469.view_of())?.to_f64()
+            probs[i] = (0.65 * probs[i] + 0.35 * bp).to_f32().to_f64()
+            span[i] = 0.5
+        }
+    }
+    let page: f64 = if base.is_empty() {
+        0.0
+    } else {
+        score_forest(w.forest(Head.Article), x.page.view_of())?.to_f64()
+    }
+    EngineScores { page: page, base: move base, probs: move probs, span: move span }
+}
+
+fn round_conf(v: f64) -> f64 {
+    let cl = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+    std.f64.round(cl * 10000.0) / 10000.0
+}
+
+fn take_chars_exact(s: str, n: u64) -> str {
+    let b = std.bytes.of_str(s)
+    let bv = b.view_of()
+    let end: u64 = 0u64
+    let cnt: u64 = 0u64
+    while end < bv.len() && cnt < n {
+        let (_, st) = decode_utf8_at(bv, end)
+        if st == 0u64 { break }
+        end = end + st
+        cnt = cnt + 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    out.push_bytes(bv[0u64..end])
+    out.into_str_lossy()
+}
+
+/// Extract article or main content using an explicit weights bundle and optional stock fallback.
+pub fn extract_with_weights(
+    html: str,
+    weights: WeightsBundle,
+    stock: Option<view WeightsBundle>,
+    options: ExtractOptions,
+) -> FullExtractResult fails { ExtractError } {
+    extract_with_weights_url(html, weights, stock, options, .None)?
+}
+
+pub fn extract_with_weights_url(
+    html: str,
+    weights: WeightsBundle,
+    stock: Option<view WeightsBundle>,
+    options: ExtractOptions,
+    url: Option<str>,
+) -> FullExtractResult fails { ExtractError } {
+    if weights.version != Version.Stock && weights.version != Version.V10C {
+        fail ExtractError.InvalidCheckpoint
+    }
+    if html.len() > 10u64 * 1024u64 * 1024u64 || !has_valid_tag(html) {
+        fail ExtractError.InvalidInput
+    }
+    let main = options.mode == ExtractMode.MainContent
+    let mc = weights.version == Version.V10C
+    let doc = parse_html(trim_page(html))
+    let x = build_features(doc, mc && main)
+    let b = x.blocks.view_of()
+    let m = x.meta
+
+    let long_p: u64 = 0u64
+    for i in 0u64..b.len() {
+        let v = b[i]
+        if v.tag == "p" && v.word_count >= 25u64 && v.context.flags.chrome == 0u32 && !v.context.in_nav {
+            long_p = long_p + 1u64
+            if long_p == 6u64 { break }
+        }
+    }
+    let is_long = long_p == 6u64
+    let ld_editorial = for ai in 0u64..m.articles.len() {
+        let a = m.articles[ai]
+        if a.article && !a.headline.is_empty() && (!a.author.is_empty() || !a.published.is_empty()) {
+            break true
+        }
+    } else {
+        false
+    }
+    let editorial = is_long || ld_editorial
+    let use_stock = mc && (!main || editorial) && (stock is .Some(_))
+
+    let s = EngineScores { page: 0.0, base: [], probs: [], span: [] }
+    let indices: Vec<u64> = []
+    loop {
+        if use_stock {
+            if stock is .Some(sw) {
+                s = score_engine(x, sw)?
+            } else {
+                s = score_engine(x, weights)?
+            }
+        } else {
+            s = score_engine(x, weights)?
+        }
+        let active_mc = if use_stock {
+            match stock { .Some(sw) => sw.version == Version.V10C, .None => weights.version == Version.V10C }
+        } else { weights.version == Version.V10C }
+        let active_cut = if use_stock {
+            match stock { .Some(sw) => sw.limits.body_block.to_f64(), .None => weights.limits.body_block.to_f64() }
+        } else { weights.limits.body_block.to_f64() }
+        let eff_mode = if active_mc { ExtractMode.MainContent } else { ExtractMode.Article }
+        indices = choose_blocks(b, s.probs.view_of(), active_cut, .Some(s.span.view_of()), eff_mode)?
+        let has_3w = for ii in 0u64..indices.len() {
+            if b[indices[ii]].word_count >= 3u64 { break true }
+        } else {
+            false
+        }
+        let has_25w = for bi in 0u64..b.len() {
+            if b[bi].word_count >= 25u64 && !b[bi].context.in_nav && !b[bi].context.is_hidden {
+                break true
+            }
+        } else {
+            false
+        }
+        if active_mc && indices.len() <= 1u64 && !has_3w && has_25w && (stock is .Some(_)) {
+            use_stock = true
+            continue
+        }
+        break
+    }
+    let w_is_art: f64 = if use_stock {
+        match stock { .Some(sw) => sw.limits.is_article.to_f64(), .None => weights.limits.is_article.to_f64() }
+    } else { weights.limits.is_article.to_f64() }
+
+    let has_h1 = false
+    let has_h1_match = false
+    let high_p_count: u64 = 0u64
+    for i in 0u64..b.len() {
+        let v = b[i]
+        if v.tag == "h1" {
+            has_h1 = true
+            if m.articles.len() == 1u64 && v.text == m.articles[0].headline { has_h1_match = true }
+        }
+        if v.tag == "p" && v.word_count >= 20u64 && s.base[i].to_f64() > 0.8 {
+            high_p_count = high_p_count + 1u64
+        }
+    }
+    let rescue = is_long && m.articles.len() == 1u64 && !m.articles[0].author.is_empty() && has_h1_match
+    let is_article = s.page >= w_is_art || rescue || (has_h1 && high_p_count >= 10u64)
+    let conf = round_conf(if is_article { s.page } else { 1.0 - s.page })
+    if !is_article && !main {
+        return FullExtractResult {
+            title: .None,
+            author: .None,
+            authors: [],
+            date: .None,
+            body: .None,
+            indices: [],
+            is_article: is_article,
+            is_article_confidence: conf,
+            body_confidence: conf,
+        }
+    }
+    if main && indices.is_empty() {
+        for i in 0u64..b.len() {
+            if s.probs[i] >= 0.25 && !b[i].context.in_nav && !b[i].context.is_hidden {
+                indices.push(i)
+            }
+        }
+    }
+    if indices.is_empty() && !b.is_empty() {
+        let best: u64 = 0u64
+        for i in 1u64..b.len() {
+            if s.probs[i] > s.probs[best] { best = i }
+        }
+        indices.push(best)
+    }
+    let text_parts: Vec<str> = []
+    for ii in 0u64..indices.len() {
+        text_parts.push(body_text_of(b[indices[ii]]))
+    }
+    let joined = std.text.join(text_parts, "\n\n")
+    let plain = trim_js(joined)
+    let heading_text = if x.has_heading { b[x.heading].text } else { "" }
+
+    let ld_body: Option<str> = .None
+    for ai in 0u64..m.articles.len() {
+        let a = m.articles[ai]
+        if a.article && a.head && !a.headline.is_empty() {
+            let h40 = take_chars_exact(a.headline, 40u64)
+            let hit = a.headline == m.og || a.headline == m.title || a.headline == heading_text
+                || (!a.url.is_empty() && a.url == m.canonical)
+                || m.title.starts_with(h40)
+            if hit {
+                let n = utf16_len(a.body)
+                if n > 1000u64 && 5u64 * utf16_len(plain) < n {
+                    ld_body = .Some(a.body.clone())
+                }
+                break
+            }
+        }
+    }
+    let body: Option<str> = match ld_body {
+        .Some(ab) => {
+            indices.clear()
+            .Some(move ab)
+        }
+        .None => {
+            if options.format == OutputFormat.Markdown && !indices.is_empty() {
+                render_markdown(b, indices.view_of())
+            } else if !plain.is_empty() {
+                .Some(plain.clone())
+            } else {
+                .None
+            }
+        }
+    }
+    let prob_sum: f64 = 0.0
+    for ii in 0u64..indices.len() { prob_sum = prob_sum + s.probs[indices[ii]] }
+    let idx_den: f64 = (if indices.len() > 1u64 { indices.len() } else { 1u64 }).to_f64()
+    let body_confidence = round_conf(prob_sum / idx_den)
+
+    let title: Option<str> = if use_stock {
+        match stock { .Some(sw) => rank_title(x, sw)?, .None => rank_title(x, weights)? }
+    } else { rank_title(x, weights)? }
+    let pred: DatePrediction = if use_stock {
+        match stock { .Some(sw) => rank_date(doc, x, sw)?, .None => rank_date(doc, x, weights)? }
+    } else { rank_date(doc, x, weights)? }
+    let date = pred.iso.clone()
+    let authors: Vec<str> = if use_stock {
+        match stock {
+            .Some(sw) => rank_authors(doc, x, sw, s.base.view_of(), title, pred, html)?,
+            .None => rank_authors(doc, x, weights, s.base.view_of(), title, pred, html)?,
+        }
+    } else { rank_authors(doc, x, weights, s.base.view_of(), title, pred, html)? }
+    let author: Option<str> = if authors.is_empty() { .None } else { .Some(authors[0].clone()) }
+
+    let result = FullExtractResult {
+        title: move title,
+        author: move author,
+        authors: move authors,
+        date: move date,
+        body: move body,
+        indices: move indices,
+        is_article: is_article,
+        is_article_confidence: conf,
+        body_confidence: body_confidence,
+    }
+    if options.format == OutputFormat.Markdown && options.frontmatter {
+        if result.body is .Some(md) {
+            let word_src = if !plain.is_empty() { plain } else { md }
+            result.body = .Some(prepend_frontmatter(result, url, word_src, md))
+        }
+    }
+    result
+}

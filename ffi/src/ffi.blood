@@ -31,3 +31,89 @@ pub fn be_score_head(weights: [u8], head_idx: u32, row: [f32]) -> f32 {
         core.ExtractError.InvalidCheckpoint | core.ExtractError.InvalidInput => -1.0f32,
     }
 }
+
+fn write_extract_json(
+    html: [u8],
+    weights: [u8],
+    stock: [u8],
+    mode: u32,
+    format: u32,
+    frontmatter: u32,
+    url: [u8],
+    mut out: [u8],
+) -> i32 {
+    let html_s = try { std.text.from_utf8_slice(html)? } catch { std.Malformed { .. } => return -1i32 }
+    let url_opt: Option<str> = if url.is_empty() {
+        .None
+    } else {
+        let us = try { std.text.from_utf8_slice(url)? } catch { std.Malformed { .. } => return -1i32 }
+        .Some(move us)
+    }
+    let wb = try { core.WeightsBundle.parse(weights)? } catch {
+        core.ExtractError.InvalidCheckpoint | core.ExtractError.InvalidInput => return -3i32
+    }
+    let stock_opt: Option<core.WeightsBundle> = if stock.is_empty() {
+        .None
+    } else {
+        let sb = try { core.WeightsBundle.parse(stock)? } catch {
+            core.ExtractError.InvalidCheckpoint | core.ExtractError.InvalidInput => return -3i32
+        }
+        .Some(move sb)
+    }
+    let opts = core.ExtractOptions {
+        mode: if mode == 0u32 { core.ExtractMode.MainContent } else { core.ExtractMode.Article },
+        format: if format == 0u32 { core.OutputFormat.Text } else { core.OutputFormat.Markdown },
+        frontmatter: frontmatter != 0u32,
+    }
+    let res = if stock_opt is .Some(sb) {
+        try { core.extract_with_weights_url(html_s, wb, .Some(sb), opts, url_opt)? } catch {
+            core.ExtractError.InvalidCheckpoint | core.ExtractError.InvalidInput => return -3i32
+        }
+    } else {
+        try { core.extract_with_weights_url(html_s, wb, .None, opts, url_opt)? } catch {
+            core.ExtractError.InvalidCheckpoint | core.ExtractError.InvalidInput => return -3i32
+        }
+    }
+    let encoded = std.json.encode(res)
+    let n = encoded.len()
+    if n > out.len() {
+        return -2i32
+    }
+    for i in 0u64..n {
+        out[i] = encoded.byte(i)
+    }
+    n.to_i32()
+}
+
+/// Extract article/main-content JSON with a single weights bundle.
+/// mode: 0 = main_content, 1 = article; format: 0 = text, 1 = markdown; frontmatter: 0|1.
+/// Returns bytes written on success, -1 invalid UTF-8, -2 out too small, -3 extract/checkpoint error.
+@export("be_extract_json")
+pub fn be_extract_json(
+    html: [u8],
+    weights: [u8],
+    mode: u32,
+    format: u32,
+    frontmatter: u32,
+    url: [u8],
+    mut out: [u8],
+) -> i32 {
+    write_extract_json(html, weights, [], mode, format, frontmatter, url, mut out)
+}
+
+/// Extract article/main-content JSON with an explicit stock fallback bundle (for V10C parity).
+/// mode: 0 = main_content, 1 = article; format: 0 = text, 1 = markdown; frontmatter: 0|1.
+/// Returns bytes written on success, -1 invalid UTF-8, -2 out too small, -3 extract/checkpoint error.
+@export("be_extract_stock_json")
+pub fn be_extract_stock_json(
+    html: [u8],
+    weights: [u8],
+    stock: [u8],
+    mode: u32,
+    format: u32,
+    frontmatter: u32,
+    url: [u8],
+    mut out: [u8],
+) -> i32 {
+    write_extract_json(html, weights, stock, mode, format, frontmatter, url, mut out)
+}

@@ -1,0 +1,682 @@
+namespace core;
+
+// Calendar-date normalization matching WebSift dates.rs / parseDateString.
+// Supports EN, FR, DE, ES, PT, IT, NL, JA, KO, ZH, Ukrainian & Russian genitive months,
+// 10/13-digit Unix epochs, hyphenated ISO datetimes, Chinese effective-date filtering,
+// and standalone month-year fallback (1990..=2035).
+
+fn days_in_month(y: u32, m: u32) -> u32 {
+    if m == 2u32 {
+        return if (y & 3u32) == 0u32 { 29u32 } else { 28u32 }
+    }
+    if m == 4u32 || m == 6u32 || m == 9u32 || m == 11u32 {
+        return 30u32
+    }
+    if m >= 1u32 && m <= 12u32 {
+        return 31u32
+    }
+    0u32
+}
+
+fn format_2d(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte((48u32 + (v / 10u32) % 10u32).to_u8())
+    out.push_byte((48u32 + v % 10u32).to_u8())
+}
+
+fn make_iso(y: u32, m: u32, d: u32) -> Option<str> {
+    if y < 1990u32 || y > 2035u32 || d < 1u32 || d > days_in_month(y, m) {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(10u64)
+    out.push_byte((48u32 + (y / 1000u32) % 10u32).to_u8())
+    out.push_byte((48u32 + (y / 100u32) % 10u32).to_u8())
+    out.push_byte((48u32 + (y / 10u32) % 10u32).to_u8())
+    out.push_byte((48u32 + y % 10u32).to_u8())
+    out.push_byte(45u8)
+    format_2d(mut out, m)
+    out.push_byte(45u8)
+    format_2d(mut out, d)
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
+    .Some(move s)
+}
+
+fn is_ascii_digit_u8(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn parse_epoch(bytes: [u8]) -> Option<str> {
+    let n = bytes.len()
+    if n != 10u64 && n != 13u64 {
+        return .None
+    }
+    for i in 0u64..n {
+        if !is_ascii_digit_u8(bytes[i]) {
+            return .None
+        }
+    }
+    let secs: u32 = 0u32
+    for i in 0u64..10u64 {
+        secs = secs * 10u32 + (bytes[i] - 48u8).to_u32()
+    }
+    if secs < 631152000u32 || secs > 2082758399u32 {
+        return .None
+    }
+    let offset = (secs - 631152000u32) / 86400u32
+    for year in 1990u32..=2035u32 {
+        for m in 1u32..=12u32 {
+            let span = days_in_month(year, m)
+            if offset < span {
+                return make_iso(year, m, offset + 1u32)
+            }
+            offset = offset - span
+        }
+    }
+    .None
+}
+
+pub fn month_number(word: str) -> Option<u32> {
+    if word == "january" || word == "jan" || word == "janvier" || word == "janv"
+        || word == "januar" || word == "jänner" || word == "janeiro" || word == "gennaio"
+        || word == "januari" || word == "enero" || word == "ene"
+        || word == "січня" || word == "января"
+    { return .Some(1u32) }
+    if word == "february" || word == "feb" || word == "février" || word == "fevrier"
+        || word == "févr" || word == "fevr" || word == "fév" || word == "fev"
+        || word == "februar" || word == "fevereiro" || word == "febbraio"
+        || word == "februari" || word == "febrero"
+        || word == "лютого" || word == "февраля"
+    { return .Some(2u32) }
+    if word == "march" || word == "mar" || word == "mars" || word == "märz"
+        || word == "maerz" || word == "mrz" || word == "março" || word == "maart"
+        || word == "marzo" || word == "березня" || word == "марта"
+    { return .Some(3u32) }
+    if word == "april" || word == "apr" || word == "avril" || word == "avr"
+        || word == "aprile" || word == "abril" || word == "квітня" || word == "апреля"
+    { return .Some(4u32) }
+    if word == "may" || word == "mai" || word == "maio" || word == "maggio"
+        || word == "mei" || word == "mayo" || word == "травня" || word == "мая"
+    { return .Some(5u32) }
+    if word == "june" || word == "jun" || word == "juin" || word == "juni"
+        || word == "junho" || word == "giugno" || word == "junio"
+        || word == "червня" || word == "июня"
+    { return .Some(6u32) }
+    if word == "july" || word == "jul" || word == "juillet" || word == "juil"
+        || word == "juli" || word == "julho" || word == "luglio" || word == "julio"
+        || word == "липня" || word == "июля"
+    { return .Some(7u32) }
+    if word == "august" || word == "aug" || word == "août" || word == "aout"
+        || word == "augustus" || word == "agosto" || word == "серпня" || word == "августа"
+    { return .Some(8u32) }
+    if word == "september" || word == "sept" || word == "sep" || word == "septembre"
+        || word == "setembro" || word == "settembre" || word == "septiembre" || word == "setiembre"
+        || word == "вересня" || word == "сентября"
+    { return .Some(9u32) }
+    if word == "october" || word == "oct" || word == "octobre" || word == "oktober"
+        || word == "okt" || word == "outubro" || word == "ottobre" || word == "octubre"
+        || word == "жовтня" || word == "октября"
+    { return .Some(10u32) }
+    if word == "november" || word == "nov" || word == "novembre" || word == "novembro"
+        || word == "noviembre" || word == "листопада" || word == "ноября"
+    { return .Some(11u32) }
+    if word == "december" || word == "dec" || word == "décembre" || word == "decembre"
+        || word == "déc" || word == "dezember" || word == "dez" || word == "dezembro"
+        || word == "dicembre" || word == "diciembre" || word == "dic"
+        || word == "грудня" || word == "декабря"
+    { return .Some(12u32) }
+    .None
+}
+
+fn is_date_space(c: u32) -> bool {
+    is_unicode_space(c) || c == 0xFEFFu32
+}
+
+priv fn is_blocked_char(c: u32, block_dot: bool, block_slash: bool, block_dash: bool, block_colon: bool, block_pct: bool, block_dollar: bool) -> bool {
+    is_unicode_alnum(c) || c == 95u32
+        || (block_dot && c == 46u32)
+        || (block_slash && c == 47u32)
+        || (block_dash && c == 45u32)
+        || (block_colon && c == 58u32)
+        || (block_pct && c == 37u32)
+        || (block_dollar && c == 36u32)
+}
+
+fn prev_char(bytes: [u8], pos: u64) -> Option<u32> {
+    if pos == 0u64 {
+        return .None
+    }
+    let cs = pos - 1u64
+    while cs > 0u64 && (bytes[cs] & 0xC0u8) == 0x80u8 {
+        cs = cs - 1u64
+    }
+    let (c, _) = decode_utf8_at(bytes, cs)
+    .Some(c)
+}
+
+fn next_char(bytes: [u8], pos: u64) -> Option<u32> {
+    if pos >= bytes.len() {
+        return .None
+    }
+    let (c, _) = decode_utf8_at(bytes, pos)
+    .Some(c)
+}
+
+fn cursor_take_ascii(bytes: [u8], pos: u64, lit: str) -> Option<u64> {
+    let n = lit.len()
+    if pos > bytes.len() || bytes.len() - pos < n {
+        return .None
+    }
+    for i in 0u64..n {
+        if bytes[pos + i] != lit.byte(i) {
+            return .None
+        }
+    }
+    .Some(pos + n)
+}
+
+fn cursor_spaces(bytes: [u8], pos: u64) -> (u64, bool) {
+    let p = pos
+    let n = bytes.len()
+    while p < n {
+        let (c, step) = decode_utf8_at(bytes, p)
+        if step == 0u64 || !is_date_space(c) { break }
+        p = p + step
+    }
+    (p, p > pos)
+}
+
+fn cursor_number(bytes: [u8], pos: u64, min_d: u64, max_d: u64) -> Option<(u32, u64)> {
+    let n = bytes.len()
+    let count: u64 = 0u64
+    let val: u32 = 0u32
+    while count < max_d && pos + count < n && is_ascii_digit_u8(bytes[pos + count]) {
+        val = val * 10u32 + (bytes[pos + count] - 48u8).to_u32()
+        count = count + 1u64
+    }
+    if count < min_d {
+        return .None
+    }
+    .Some((val, pos + count))
+}
+
+fn cursor_year(bytes: [u8], pos: u64, allow_short: bool) -> Option<(u32, u64)> {
+    let min_d: u64 = if allow_short { 2u64 } else { 4u64 }
+    let .Some((val, p)) = cursor_number(bytes, pos, min_d, 4u64) else { return .None }
+    if p < bytes.len() && is_ascii_digit_u8(bytes[p]) {
+        return .None
+    }
+    let digits = p - pos
+    if digits == 4u64 && val >= 1990u32 && val <= 2035u32 {
+        return .Some((val, p))
+    }
+    if digits == 2u64 {
+        if val <= 35u32 { return .Some((2000u32 + val, p)) }
+        if val >= 90u32 { return .Some((1900u32 + val, p)) }
+    }
+    .None
+}
+
+fn cursor_named_month(bytes: [u8], pos: u64) -> Option<(u32, u64)> {
+    let p = pos
+    let n = bytes.len()
+    while p < n {
+        let (c, step) = decode_utf8_at(bytes, p)
+        if step == 0u64 || !is_unicode_alpha(c) { break }
+        p = p + step
+    }
+    if p == pos {
+        return .None
+    }
+    let buf = std.bytes.Bytes.with_capacity(p - pos)
+    buf.push_bytes(bytes[pos..p])
+    let w = try { buf.to_str()? } catch { std.Malformed { .. } => return .None }
+    let .Some(m) = month_number(w) else { return .None }
+    if p < n && bytes[p] == 46u8 {
+        p = p + 1u64
+    }
+    .Some((m, p))
+}
+
+fn cursor_ordinal(bytes: [u8], pos: u64) -> Option<(u32, u64)> {
+    let .Some((d, p)) = cursor_number(bytes, pos, 1u64, 2u64) else { return .None }
+    if p < bytes.len() && is_ascii_digit_u8(bytes[p]) {
+        return .None
+    }
+    let sfx: Vec<str> = ["st", "nd", "rd", "th", "er"]
+    for i in 0u64..sfx.len() {
+        if cursor_take_ascii(bytes, p, sfx[i]) is .Some(np) {
+            return .Some((d, np))
+        }
+    }
+    .Some((d, p))
+}
+
+fn cursor_sep(bytes: [u8], pos: u64, allow_de: bool) -> Option<u64> {
+    let (p, had_gap) = cursor_spaces(bytes, pos)
+    if p < bytes.len() && bytes[p] == 44u8 {
+        let (np, _) = cursor_spaces(bytes, p + 1u64)
+        return .Some(np)
+    }
+    if allow_de && cursor_take_ascii(bytes, p, "de") is .Some(dp) {
+        let (np, sp) = cursor_spaces(bytes, dp)
+        if sp { return .Some(np) }
+    }
+    if had_gap { .Some(p) } else { .None }
+}
+
+priv fn check_end(bytes: [u8], pos: u64, block_slash: bool, block_dash: bool, block_pct: bool, block_dollar: bool) -> bool {
+    if next_char(bytes, pos) is .Some(nc) {
+        if is_blocked_char(nc, false, block_slash, block_dash, false, block_pct, block_dollar) {
+            return false
+        }
+    }
+    if pos + 1u64 < bytes.len() && bytes[pos] == 46u8 && is_ascii_digit_u8(bytes[pos + 1u64]) {
+        return false
+    }
+    true
+}
+
+fn cursor_time(bytes: [u8], pos: u64) -> Option<u64> {
+    let p = pos
+    let n = bytes.len()
+    let hyphen = false
+    if p < n && bytes[p] == 45u8 {
+        if cursor_number(bytes, p + 1u64, 1u64, 2u64) is .Some((_, p1)) {
+            if p1 < n && bytes[p1] == 58u8 {
+                if cursor_number(bytes, p1 + 1u64, 2u64, 2u64) is .Some(_) {
+                    p = p + 1u64
+                    hyphen = true
+                }
+            }
+        }
+    }
+    if !hyphen {
+        let start = p
+        while p < n {
+            let (c, step) = decode_utf8_at(bytes, p)
+            if step == 0u64 || (c != 116u32 && !is_date_space(c)) { break }
+            p = p + step
+        }
+        if p == start {
+            return .None
+        }
+    }
+    let .Some((_, p2)) = cursor_number(bytes, p, 1u64, 2u64) else { return .None }
+    if p2 >= n || bytes[p2] != 58u8 { return .None }
+    let .Some((_, p3)) = cursor_number(bytes, p2 + 1u64, 2u64, 2u64) else { return .None }
+    p = p3
+    if p < n && bytes[p] == 58u8 {
+        let .Some((_, p4)) = cursor_number(bytes, p + 1u64, 2u64, 2u64) else { return .None }
+        p = p4
+        if p < n && bytes[p] == 46u8 {
+            p = p + 1u64
+            while p < n && is_ascii_digit_u8(bytes[p]) { p = p + 1u64 }
+        }
+    }
+    let (zp, _) = cursor_spaces(bytes, p)
+    if cursor_take_ascii(bytes, zp, "z") is .Some(z1) {
+        p = z1
+    } else if cursor_take_ascii(bytes, zp, "gmt") is .Some(z2) {
+        p = z2
+    } else if cursor_take_ascii(bytes, zp, "utc") is .Some(z3) {
+        p = z3
+    } else if zp < n && (bytes[zp] == 43u8 || bytes[zp] == 45u8) {
+        if cursor_number(bytes, zp + 1u64, 2u64, 2u64) is .Some((_, z4)) {
+            let z5 = if z4 < n && bytes[z4] == 58u8 { z4 + 1u64 } else { z4 }
+            if cursor_number(bytes, z5, 2u64, 2u64) is .Some((_, z6)) {
+                p = z6
+            }
+        }
+    }
+    if next_char(bytes, p) is .Some(nc) {
+        if is_blocked_char(nc, false, true, true, false, false, false) {
+            return .None
+        }
+    }
+    .Some(p)
+}
+
+fn is_european_context(bytes: [u8], pos: u64) -> bool {
+    let chars_back: u64 = 0u64
+    let start = pos
+    while start > 0u64 && chars_back < 25u64 {
+        let cs = start - 1u64
+        while cs > 0u64 && (bytes[cs] & 0xC0u8) == 0x80u8 {
+            cs = cs - 1u64
+        }
+        start = cs
+        chars_back = chars_back + 1u64
+    }
+    let buf = std.bytes.Bytes.with_capacity(pos - start)
+    if pos > start { buf.push_bytes(bytes[start..pos]) }
+    let win = try { buf.to_str()? } catch { std.Malformed { .. } => return false }
+    if win.contains("mis à jour") || win.contains("mis a jour") {
+        return true
+    }
+    let wb = std.bytes.of_str(win)
+    let i: u64 = 0u64
+    while i < wb.len() {
+        while i < wb.len() {
+            let (c, step) = decode_utf8_at(wb.view_of(), i)
+            if step == 0u64 || is_unicode_alnum(c) || c == 95u32 { break }
+            i = i + step
+        }
+        let ws = i
+        while i < wb.len() {
+            let (c, step) = decode_utf8_at(wb.view_of(), i)
+            if step == 0u64 || (!is_unicode_alnum(c) && c != 95u32) { break }
+            i = i + step
+        }
+        if i > ws {
+            let tbuf = std.bytes.Bytes.with_capacity(i - ws)
+            tbuf.push_bytes(wb.view_of()[ws..i])
+            let w = tbuf.into_str_lossy()
+            if w == "le" || w == "du" || w == "publie" || w == "poste"
+                || w == "par" || w == "am" || w == "vom" || w == "el"
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn match_numeric(bytes: [u8], pos: u64) -> Option<(u8, u64, str)> {
+    let prev = prev_char(bytes, pos)
+    let p = pos
+    let french = false
+    if cursor_take_ascii(bytes, p, "le") is .Some(lp) {
+        if prev is .Some(pc) {
+            if is_unicode_alnum(pc) || pc == 95u32 { return .None }
+        }
+        let (sp_p, had_sp) = cursor_spaces(bytes, lp)
+        if !had_sp { return .None }
+        p = sp_p
+        french = true
+    } else if prev is .Some(pc) {
+        if is_blocked_char(pc, true, true, true, true, false, false) {
+            return .None
+        }
+    }
+    let .Some((a, p1)) = cursor_number(bytes, p, 1u64, 2u64) else { return .None }
+    if p1 >= bytes.len() { return .None }
+    let sep = bytes[p1]
+    if !(sep == 46u8 || sep == 47u8 || (french && (sep == 45u8 || sep == 32u8))) {
+        return .None
+    }
+    let .Some((b, p2)) = cursor_number(bytes, p1 + 1u64, 1u64, 2u64) else { return .None }
+    if p2 >= bytes.len() || bytes[p2] != sep { return .None }
+    let .Some((y, p3)) = cursor_year(bytes, p2 + 1u64, french || sep == 47u8) else { return .None }
+    if french {
+        if !check_end(bytes, p3, true, true, false, false) { return .None }
+        let .Some(s) = make_iso(y, b, a) else { return .None }
+        return .Some((2u8, p3, move s))
+    }
+    if sep == 46u8 {
+        if !check_end(bytes, p3, false, false, false, false) { return .None }
+        let .Some(s) = make_iso(y, b, a) else { return .None }
+        return .Some((5u8, p3, move s))
+    }
+    if prev is .Some(pc) {
+        if pc == 36u32 || pc == 37u32 { return .None }
+    }
+    if !check_end(bytes, p3, true, true, true, true) { return .None }
+    let day_first = a > 12u32 || (b <= 12u32 && is_european_context(bytes, pos))
+    let m = if day_first { b } else { a }
+    let d = if day_first { a } else { b }
+    let .Some(s) = make_iso(y, m, d) else { return .None }
+    .Some((6u8, p3, move s))
+}
+
+fn match_year_first(bytes: [u8], pos: u64) -> Option<(u8, u64, str)> {
+    let .Some((y, p0)) = cursor_year(bytes, pos, false) else { return .None }
+    let (p, spaced) = cursor_spaces(bytes, p0)
+    let is_cjk_y = cursor_take_ascii(bytes, p, "年") ?? (cursor_take_ascii(bytes, p, "년") ?? 0u64)
+    if is_cjk_y > 0u64 {
+        let (pm, _) = cursor_spaces(bytes, is_cjk_y)
+        let .Some((m, pm2)) = cursor_number(bytes, pm, 1u64, 2u64) else { return .None }
+        let (pm3, _) = cursor_spaces(bytes, pm2)
+        let is_cjk_m = cursor_take_ascii(bytes, pm3, "月") ?? (cursor_take_ascii(bytes, pm3, "월") ?? 0u64)
+        if is_cjk_m == 0u64 { return .None }
+        let (pd, _) = cursor_spaces(bytes, is_cjk_m)
+        let .Some((d, pd2)) = cursor_number(bytes, pd, 1u64, 2u64) else { return .None }
+        let (pd3, _) = cursor_spaces(bytes, pd2)
+        let is_cjk_d = cursor_take_ascii(bytes, pd3, "日") ?? (cursor_take_ascii(bytes, pd3, "일") ?? 0u64)
+        if is_cjk_d == 0u64 { return .None }
+        let .Some(s) = make_iso(y, m, d) else { return .None }
+        return .Some((4u8, is_cjk_d, move s))
+    }
+    let prev = prev_char(bytes, pos)
+    if prev is .Some(pc) {
+        if is_blocked_char(pc, true, true, true, false, false, false) { return .None }
+    }
+    if spaced || (p < bytes.len() && bytes[p] == 44u8) {
+        let p2 = if p < bytes.len() && bytes[p] == 44u8 { p + 1u64 } else { p }
+        let (p3, _) = cursor_spaces(bytes, p2)
+        let .Some((m, p4)) = cursor_named_month(bytes, p3) else { return .None }
+        let (p5, had_sp) = cursor_spaces(bytes, p4)
+        if !had_sp { return .None }
+        let .Some((d, p6)) = cursor_ordinal(bytes, p5) else { return .None }
+        let .Some(s) = make_iso(y, m, d) else { return .None }
+        return .Some((4u8, p6, move s))
+    }
+    if p >= bytes.len() { return .None }
+    let sep = bytes[p]
+    if sep != 45u8 && sep != 47u8 && sep != 46u8 { return .None }
+    let .Some((m, p1)) = cursor_number(bytes, p + 1u64, 1u64, 2u64) else { return .None }
+    if p1 >= bytes.len() || bytes[p1] != sep { return .None }
+    let .Some((d, p2)) = cursor_number(bytes, p1 + 1u64, 1u64, 2u64) else { return .None }
+    let .Some(s) = make_iso(y, m, d) else { return .None }
+    if sep == 45u8 {
+        if cursor_time(bytes, p2) is .Some(tp) {
+            return .Some((1u8, tp, move s))
+        }
+    }
+    if prev is .Some(pc) {
+        if pc == 58u32 { return .None }
+    }
+    if sep == 46u8 {
+        if !check_end(bytes, p2, false, false, false, false) { return .None }
+        return .Some((5u8, p2, move s))
+    }
+    if !check_end(bytes, p2, true, true, false, false) { return .None }
+    .Some((2u8, p2, move s))
+}
+
+fn match_named_date(bytes: [u8], pos: u64) -> Option<(u8, u64, str)> {
+    let day_first = pos < bytes.len() && is_ascii_digit_u8(bytes[pos])
+    if prev_char(bytes, pos) is .Some(pc) {
+        if is_blocked_char(pc, day_first, day_first, day_first, false, false, false) {
+            return .None
+        }
+    }
+    let m: u32 = 0u32
+    let d: u32 = 0u32
+    let p: u64 = pos
+    if day_first {
+        let .Some((dd, p1)) = cursor_ordinal(bytes, p) else { return .None }
+        d = dd
+        p = if p1 < bytes.len() && bytes[p1] == 46u8 { p1 + 1u64 } else { p1 }
+        let (p2, had_sp) = cursor_spaces(bytes, p)
+        if !had_sp { return .None }
+        p = p2
+        if cursor_take_ascii(bytes, p, "de") is .Some(dp) {
+            let (p3, dsp) = cursor_spaces(bytes, dp)
+            if dsp { p = p3 }
+        }
+        let .Some((mm, p4)) = cursor_named_month(bytes, p) else { return .None }
+        m = mm
+        p = p4
+    } else {
+        let .Some((mm, p1)) = cursor_named_month(bytes, p) else { return .None }
+        m = mm
+        let (p2, had_sp) = cursor_spaces(bytes, p1)
+        if !had_sp { return .None }
+        let .Some((dd, p3)) = cursor_ordinal(bytes, p2) else { return .None }
+        d = dd
+        p = if p3 < bytes.len() && bytes[p3] == 46u8 { p3 + 1u64 } else { p3 }
+    }
+    let .Some(p_sep) = cursor_sep(bytes, p, day_first) else { return .None }
+    let .Some((y, p_end)) = cursor_year(bytes, p_sep, false) else { return .None }
+    let .Some(s) = make_iso(y, m, d) else { return .None }
+    .Some((3u8, p_end, move s))
+}
+
+fn ends_with_bytes(bytes: [u8], end: u64, lit: str) -> bool {
+    let n = lit.len()
+    if end < n || end > bytes.len() { return false }
+    let start = end - n
+    for i in 0u64..n {
+        if bytes[start + i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+fn starts_with_bytes(bytes: [u8], start: u64, lit: str) -> bool {
+    let n = lit.len()
+    if start > bytes.len() || bytes.len() - start < n { return false }
+    for i in 0u64..n {
+        if bytes[start + i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+fn is_effective_date(bytes: [u8], start: u64, end: u64) -> bool {
+    let b_end = start
+    while b_end > 0u64 {
+        let cs = b_end - 1u64
+        while cs > 0u64 && (bytes[cs] & 0xC0u8) == 0x80u8 { cs = cs - 1u64 }
+        let (c, _) = decode_utf8_at(bytes, cs)
+        if is_date_space(c) || c == 58u32 || c == 0xFF1Au32 {
+            b_end = cs
+        } else {
+            break
+        }
+    }
+    if ends_with_bytes(bytes, b_end, "施行日期") || ends_with_bytes(bytes, b_end, "生效日期") {
+        return true
+    }
+    let (a_start, _) = cursor_spaces(bytes, end)
+    let a = if starts_with_bytes(bytes, a_start, "起") { a_start + 3u64 } else { a_start }
+    if starts_with_bytes(bytes, a, "施行") && !starts_with_bytes(bytes, a + 6u64, "日期") {
+        return true
+    }
+    if starts_with_bytes(bytes, a, "生效") && !starts_with_bytes(bytes, a + 6u64, "日期") {
+        return true
+    }
+    false
+}
+
+fn match_month_year(bytes: [u8]) -> Option<str> {
+    let (p0, _) = cursor_spaces(bytes, 0u64)
+    let .Some((m, p1)) = cursor_named_month(bytes, p0) else { return .None }
+    let (p2, had_sp) = cursor_spaces(bytes, p1)
+    if !had_sp { return .None }
+    let .Some((y, p3)) = cursor_year(bytes, p2, false) else { return .None }
+    let (p4, _) = cursor_spaces(bytes, p3)
+    if p4 != bytes.len() { return .None }
+    make_iso(y, m, 1u32)
+}
+
+struct DateMatch {
+    prio: u8,
+    char_len: u64,
+    start: u64,
+    end: u64,
+    iso: str,
+}
+
+fn char_count_slice(bytes: [u8], start: u64, end: u64) -> u64 {
+    let n: u64 = 0u64
+    for i in start..end {
+        if (bytes[i] & 0xC0u8) != 0x80u8 { n = n + 1u64 }
+    }
+    n
+}
+
+fn match_before(a: DateMatch, b: DateMatch) -> bool {
+    if a.prio != b.prio { return a.prio < b.prio }
+    if a.char_len != b.char_len { return a.char_len > b.char_len }
+    if a.start != b.start { return a.start < b.start }
+    a.end < b.end
+}
+
+/// Return the first valid non-effective date in text; retain the written day for zoned dates.
+pub fn normalize_date(s: str) -> Option<str> {
+    let trimmed = trim_js(s)
+    let tb = std.bytes.of_str(trimmed)
+    if parse_epoch(tb.view_of()) is .Some(ep) {
+        return .Some(move ep)
+    }
+    let lower = to_lower_unicode(trimmed)
+    let bytes = std.bytes.of_str(lower)
+    let bv = bytes.view_of()
+    let len = bv.len()
+    let matches: Vec<DateMatch> = []
+    let i: u64 = 0u64
+    while i < len {
+        let (c, step) = decode_utf8_at(bv, i)
+        if step == 0u64 { break }
+        if is_ascii_digit_u8(bv[i]) || is_unicode_alpha(c) {
+            if c == 49u32 || c == 50u32 {
+                if match_year_first(bv, i) is .Some((pr, end, iso)) {
+                    matches.push(DateMatch { prio: pr, char_len: char_count_slice(bv, i, end), start: i, end: end, iso: move iso })
+                }
+            }
+            if is_ascii_digit_u8(bv[i]) || c == 108u32 {
+                if match_numeric(bv, i) is .Some((pr, end, iso)) {
+                    matches.push(DateMatch { prio: pr, char_len: char_count_slice(bv, i, end), start: i, end: end, iso: move iso })
+                }
+            }
+            if match_named_date(bv, i) is .Some((pr, end, iso)) {
+                matches.push(DateMatch { prio: pr, char_len: char_count_slice(bv, i, end), start: i, end: end, iso: move iso })
+            }
+        }
+        i = i + step
+    }
+    if matches.is_empty() {
+        return match_month_year(bv)
+    }
+    // Sort by priority, descending char_len, ascending start, ascending end.
+    for k in 1u64..matches.len() {
+        let j = k
+        while j > 0u64 && match_before(matches[j], matches[j - 1u64]) {
+            let a = DateMatch { prio: matches[j - 1u64].prio, char_len: matches[j - 1u64].char_len, start: matches[j - 1u64].start, end: matches[j - 1u64].end, iso: matches[j - 1u64].iso.clone() }
+            let b = DateMatch { prio: matches[j].prio, char_len: matches[j].char_len, start: matches[j].start, end: matches[j].end, iso: matches[j].iso.clone() }
+            matches[j - 1u64] = move b
+            matches[j] = move a
+            j = j - 1u64
+        }
+    }
+    let chosen: Vec<DateMatch> = []
+    for k in 0u64..matches.len() {
+        let m_s = matches[k].start
+        let m_e = matches[k].end
+        let overlaps = for ci in 0u64..chosen.len() {
+            if !(m_e <= chosen[ci].start || m_s >= chosen[ci].end) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !overlaps {
+            chosen.push(DateMatch { prio: matches[k].prio, char_len: matches[k].char_len, start: m_s, end: m_e, iso: matches[k].iso.clone() })
+        }
+    }
+    // Sort chosen by start position ascending.
+    for k in 1u64..chosen.len() {
+        let j = k
+        while j > 0u64 && chosen[j].start < chosen[j - 1u64].start {
+            let a = DateMatch { prio: chosen[j - 1u64].prio, char_len: chosen[j - 1u64].char_len, start: chosen[j - 1u64].start, end: chosen[j - 1u64].end, iso: chosen[j - 1u64].iso.clone() }
+            let b = DateMatch { prio: chosen[j].prio, char_len: chosen[j].char_len, start: chosen[j].start, end: chosen[j].end, iso: chosen[j].iso.clone() }
+            chosen[j - 1u64] = move b
+            chosen[j] = move a
+            j = j - 1u64
+        }
+    }
+    for k in 0u64..chosen.len() {
+        if !is_effective_date(bv, chosen[k].start, chosen[k].end) {
+            return .Some(chosen[k].iso.clone())
+        }
+    }
+    .None
+}

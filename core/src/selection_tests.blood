@@ -1,0 +1,52 @@
+namespace core;
+
+test "selection rejects misaligned and non-finite scores" {
+    let doc = parse_html("<article><p>One two three four five six seven eight nine ten eleven twelve.</p></article>")
+    let b = extract_blocks(doc)
+    let r1 = try { let _ = choose_blocks(b.view_of(), [], 0.5, .None, ExtractMode.Article)?; false } catch {
+        ExtractError.InvalidInput => true
+        ExtractError.InvalidCheckpoint => false
+    }
+    let r2 = try { let _ = choose_blocks(b.view_of(), [std.f64.NAN], 0.5, .None, ExtractMode.Article)?; false } catch {
+        ExtractError.InvalidInput => true
+        ExtractError.InvalidCheckpoint => false
+    }
+    let r3 = try { let _ = choose_blocks(b.view_of(), [0.9], std.f64.INFINITY, .None, ExtractMode.Article)?; false } catch {
+        ExtractError.InvalidInput => true
+        ExtractError.InvalidCheckpoint => false
+    }
+    let r4 = try { let _ = choose_blocks(b.view_of(), [0.9], 0.5, .Some([0.5, 0.5]), ExtractMode.Article)?; false } catch {
+        ExtractError.InvalidInput => true
+        ExtractError.InvalidCheckpoint => false
+    }
+    assert(r1 && r2 && r3 && r4)
+}
+
+test "selection removes repeated runs and trims peripheral edges" {
+    let html = "<nav><a href='/1'>One link item here</a> <a href='/2'>Two</a></nav><article><p>First substantial paragraph of genuine article prose with many informative and useful words for testing anchor logic properly.</p><p>Second substantial paragraph of genuine article prose with many informative and useful words for testing anchor logic properly.</p><p>Third substantial paragraph of genuine article prose with many informative and useful words for testing anchor logic properly.</p><p>Fourth substantial paragraph of genuine article prose with many informative and useful words for testing anchor logic properly.</p><p>Fifth substantial paragraph of genuine article prose with many informative and useful words for testing anchor logic properly.</p></article><footer><p>Copyright notice footer text here.</p></footer>"
+    let blocks = extract_blocks(parse_html(html))
+    let probs: Vec<f64> = []
+    for _ in 0u64..blocks.len() { probs.push(0.95) }
+    let kept = try { choose_blocks(blocks.view_of(), probs.view_of(), 0.5, .None, ExtractMode.MainContent)? } catch {
+        ExtractError.InvalidInput | ExtractError.InvalidCheckpoint => []
+    }
+    assert(kept.len() == 5u64)
+}
+
+test "selection renders markdown table heading blockquote" {
+    let html = "<article><h2>Guide</h2><blockquote>Line one<br>Line two</blockquote><table><tr><th>Name</th><th>Val</th></tr><tr><td>A|B</td><td>1</td></tr></table></article>"
+    let blocks = extract_blocks(parse_html(html))
+    let res = try {
+        extract_scored(blocks.view_of(), [0.9, 0.9, 0.9], 0.5, .None, ExtractOptions {
+            mode: ExtractMode.MainContent,
+            format: OutputFormat.Markdown,
+            frontmatter: false,
+        })?
+    } catch {
+        ExtractError.InvalidInput | ExtractError.InvalidCheckpoint => SelectedResult { body: .None, indices: [] }
+    }
+    let body = match res.body { .Some(s) => s, .None => "" }
+    assert(body.contains("## Guide"))
+    assert(body.contains("> Line one\n> Line two"))
+    assert(body.contains("| A\\|B | 1 |"))
+}

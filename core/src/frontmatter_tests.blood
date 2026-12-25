@@ -1,0 +1,28 @@
+namespace core;
+
+test "frontmatter emits escaped yaml and strips credentialed urls" {
+    let res = FullExtractResult {
+        title: .Some("Line \"1\"\nNext\u{2028}Line"),
+        author: .Some("Alice"),
+        authors: ["Alice", "Bob"],
+        date: .Some("2026-05-04"),
+        body: .Some("One two three four."),
+        indices: [0u64],
+        is_article: true,
+        is_article_confidence: 1.0,
+        body_confidence: 1.0,
+    }
+    let ok = with_frontmatter(res, .Some("https://Example.ORG:8443/post?a=1"), "One two three four.")
+    assert ok.starts_with("---\n")
+    assert ok.contains("title: \"Line \\\"1\\\"\\nNext\\u2028Line\"\n")
+    assert ok.contains("author: \"Alice, Bob\"\n")
+    assert ok.contains("published: \"2026-05-04\"\n")
+    assert ok.contains("source: \"https://Example.ORG:8443/post?a=1\"\n")
+    assert ok.contains("domain: \"example.org\"\n")
+    assert ok.contains("word_count: 4\n---\n\nOne two three four.")
+
+    let cred = with_frontmatter(res, .Some("https://user:pass@example.com/a"), "Hello world")
+    assert !cred.contains("source:")
+    assert !cred.contains("domain:")
+    assert cred.contains("word_count: 2\n")
+}

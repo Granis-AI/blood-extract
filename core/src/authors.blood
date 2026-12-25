@@ -1,0 +1,542 @@
+namespace core;
+
+// Visible byline parser and diacritic-folding author key normalizer.
+// Exact port of WebSift authors.rs.
+
+fn author_visible(c: u32) -> Option<u32> {
+    if (c >= 0x200Bu32 && c <= 0x200Du32) || c == 0xFEFFu32 || c == 0xADu32 {
+        return .None
+    }
+    if c == 0x2019u32 || c == 0x2018u32 || c == 96u32 || c == 0xB4u32 {
+        return .Some(39u32)
+    }
+    if c >= 0xFF01u32 && c <= 0xFF5Eu32 {
+        return .Some(c - 0xFEE0u32)
+    }
+    .Some(c)
+}
+
+fn fold_author_char(mut out: std.bytes.Bytes, c: u32) {
+    if c == 0xE6u32 { out.push_str("ae"); return }
+    if c == 0x153u32 { out.push_str("oe"); return }
+    if c == 0xDFu32 { out.push_str("ss"); return }
+    if c == 0xFEu32 { out.push_str("th"); return }
+    if c == 0x3C2u32 { push_utf8_scalar(mut out, 0x3C3u32); return }
+    if c == 0xB5u32 { push_utf8_scalar(mut out, 0x3BCu32); return }
+    if c == 0x17Fu32 { out.push_byte(115u8); return }
+    // Latin-1 / Extended-A / Extended-B / Latin Extended Additional folding
+    if (c >= 0xE0u32 && c <= 0xE5u32) || c == 0x101u32 || c == 0x103u32 || c == 0x105u32
+        || c == 0x1CEu32 || c == 0x1DFu32 || c == 0x1E1u32 || c == 0x1FBu32 || c == 0x201u32
+        || c == 0x203u32 || c == 0x227u32 || c == 0x1E01u32 || c == 0x1EA1u32 || c == 0x1EA3u32
+        || c == 0x1EA5u32 || c == 0x1EA7u32 || c == 0x1EA9u32 || c == 0x1EABu32 || c == 0x1EADu32
+        || c == 0x1EAFu32 || c == 0x1EB1u32 || c == 0x1EB3u32 || c == 0x1EB5u32 || c == 0x1EB7u32
+    { out.push_byte(97u8); return }
+    if c == 0x1E03u32 || c == 0x1E05u32 || c == 0x1E07u32 { out.push_byte(98u8); return }
+    if c == 0xE7u32 || c == 0x107u32 || c == 0x109u32 || c == 0x10Bu32 || c == 0x10Du32 || c == 0x1E09u32
+    { out.push_byte(99u8); return }
+    if c == 0x111u32 || c == 0xF0u32 || c == 0x10Fu32 || c == 0x1E0Bu32 || c == 0x1E0Du32
+        || c == 0x1E0Fu32 || c == 0x1E11u32 || c == 0x1E13u32
+    { out.push_byte(100u8); return }
+    if (c >= 0xE8u32 && c <= 0xEBu32) || c == 0x113u32 || c == 0x115u32 || c == 0x117u32
+        || c == 0x119u32 || c == 0x11Bu32 || c == 0x205u32 || c == 0x207u32 || c == 0x229u32
+        || c == 0x1E15u32 || c == 0x1E17u32 || c == 0x1E19u32 || c == 0x1E1Bu32 || c == 0x1E1Du32
+        || c == 0x1EB9u32 || c == 0x1EBBu32 || c == 0x1EBDu32 || c == 0x1EBFu32 || c == 0x1EC1u32
+        || c == 0x1EC3u32 || c == 0x1EC5u32 || c == 0x1EC7u32
+    { out.push_byte(101u8); return }
+    if c == 0x1E1Fu32 { out.push_byte(102u8); return }
+    if c == 0x11Du32 || c == 0x11Fu32 || c == 0x121u32 || c == 0x123u32 || c == 0x1E7u32
+        || c == 0x1F5u32 || c == 0x1E21u32
+    { out.push_byte(103u8); return }
+    if c == 0x125u32 || c == 0x21Fu32 || c == 0x1E23u32 || c == 0x1E25u32 || c == 0x1E27u32
+        || c == 0x1E29u32 || c == 0x1E2Bu32 || c == 0x1E96u32
+    { out.push_byte(104u8); return }
+    if c == 0x131u32 || (c >= 0xECu32 && c <= 0xEFu32) || c == 0x129u32 || c == 0x12Bu32
+        || c == 0x12Du32 || c == 0x12Fu32 || c == 0x1D0u32 || c == 0x209u32 || c == 0x20Bu32
+        || c == 0x1E2Du32 || c == 0x1E2Fu32 || c == 0x1EC9u32 || c == 0x1ECBu32
+    { out.push_byte(105u8); return }
+    if c == 0x135u32 || c == 0x1F0u32 { out.push_byte(106u8); return }
+    if c == 0x137u32 || c == 0x1E9u32 || c == 0x1E31u32 || c == 0x1E33u32 || c == 0x1E35u32
+    { out.push_byte(107u8); return }
+    if c == 0x142u32 || c == 0x13Au32 || c == 0x13Cu32 || c == 0x13Eu32 || c == 0x1E37u32
+        || c == 0x1E39u32 || c == 0x1E3Bu32 || c == 0x1E3Du32
+    { out.push_byte(108u8); return }
+    if c == 0x1E3Fu32 || c == 0x1E41u32 || c == 0x1E43u32 { out.push_byte(109u8); return }
+    if c == 0xF1u32 || c == 0x144u32 || c == 0x146u32 || c == 0x148u32 || c == 0x1F9u32
+        || c == 0x1E45u32 || c == 0x1E47u32 || c == 0x1E49u32 || c == 0x1E4Bu32
+    { out.push_byte(110u8); return }
+    if c == 0xF8u32 || (c >= 0xF2u32 && c <= 0xF6u32) || c == 0x14Du32 || c == 0x14Fu32
+        || c == 0x151u32 || c == 0x1A1u32 || c == 0x1D2u32 || c == 0x1EBu32 || c == 0x1EDu32
+        || c == 0x20Du32 || c == 0x20Fu32 || c == 0x22Bu32 || c == 0x22Du32 || c == 0x22Fu32
+        || c == 0x231u32 || c == 0x1E4Du32 || c == 0x1E4Fu32 || c == 0x1E51u32 || c == 0x1E53u32
+        || c == 0x1ECDu32 || c == 0x1ECFu32 || c == 0x1ED1u32 || c == 0x1ED3u32 || c == 0x1ED5u32
+        || c == 0x1ED7u32 || c == 0x1ED9u32 || c == 0x1EDBu32 || c == 0x1EDDu32 || c == 0x1EDFu32
+        || c == 0x1EE1u32 || c == 0x1EE3u32
+    { out.push_byte(111u8); return }
+    if c == 0x1E55u32 || c == 0x1E57u32 { out.push_byte(112u8); return }
+    if c == 0x155u32 || c == 0x157u32 || c == 0x159u32 || c == 0x211u32 || c == 0x213u32
+        || c == 0x1E59u32 || c == 0x1E5Bu32 || c == 0x1E5Du32 || c == 0x1E5Fu32
+    { out.push_byte(114u8); return }
+    if c == 0x15Bu32 || c == 0x15Du32 || c == 0x15Fu32 || c == 0x161u32 || c == 0x219u32
+        || c == 0x1E61u32 || c == 0x1E63u32 || c == 0x1E65u32 || c == 0x1E67u32 || c == 0x1E69u32
+    { out.push_byte(115u8); return }
+    if c == 0x163u32 || c == 0x165u32 || c == 0x21Bu32 || c == 0x1E6Bu32 || c == 0x1E6Du32
+        || c == 0x1E6Fu32 || c == 0x1E71u32 || c == 0x1E97u32
+    { out.push_byte(116u8); return }
+    if (c >= 0xF9u32 && c <= 0xFCu32) || c == 0x169u32 || c == 0x16Bu32 || c == 0x16Du32
+        || c == 0x16Fu32 || c == 0x171u32 || c == 0x173u32 || c == 0x1B0u32 || c == 0x1D4u32
+        || c == 0x1D6u32 || c == 0x1D8u32 || c == 0x1DAu32 || c == 0x1DCu32 || c == 0x215u32
+        || c == 0x217u32 || c == 0x1E73u32 || c == 0x1E75u32 || c == 0x1E77u32 || c == 0x1E79u32
+        || c == 0x1E7Bu32 || c == 0x1EE5u32 || c == 0x1EE7u32 || c == 0x1EE9u32 || c == 0x1EEBu32
+        || c == 0x1EEDu32 || c == 0x1EEFu32 || c == 0x1EF1u32
+    { out.push_byte(117u8); return }
+    if c == 0x1E7Du32 || c == 0x1E7Fu32 { out.push_byte(118u8); return }
+    if c == 0x175u32 || c == 0x1E81u32 || c == 0x1E83u32 || c == 0x1E85u32 || c == 0x1E87u32
+        || c == 0x1E89u32 || c == 0x1E98u32
+    { out.push_byte(119u8); return }
+    if c == 0x1E8Bu32 || c == 0x1E8Du32 { out.push_byte(120u8); return }
+    if c == 0xFDu32 || c == 0xFFu32 || c == 0x177u32 || c == 0x233u32 || c == 0x1E8Fu32
+        || c == 0x1E99u32 || c == 0x1EF3u32 || c == 0x1EF5u32 || c == 0x1EF7u32 || c == 0x1EF9u32
+    { out.push_byte(121u8); return }
+    if c == 0x17Au32 || c == 0x17Cu32 || c == 0x17Eu32 || c == 0x1E91u32 || c == 0x1E93u32 || c == 0x1E95u32
+    { out.push_byte(122u8); return }
+    push_utf8_scalar(mut out, c)
+}
+
+pub fn author_key(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let bv = bytes.view_of()
+    let out = std.bytes.Bytes.with_capacity(bv.len())
+    let space = false
+    let i: u64 = 0u64
+    while i < bv.len() {
+        let (raw_c, step) = decode_utf8_at(bv, i)
+        if step == 0u64 { break }
+        i = i + step
+        let .Some(vc) = author_visible(raw_c) else { continue }
+        let c = lower_scalar(vc)
+        if c >= 0x300u32 && c <= 0x36Fu32 { continue }
+        if !is_unicode_alnum(c) && c != 95u32 {
+            space = !out.is_empty()
+            continue
+        }
+        if space {
+            out.push_byte(32u8)
+            space = false
+        }
+        fold_author_char(mut out, c)
+    }
+    out.into_str_lossy()
+}
+
+const AUTHOR_ROLES: str = "engineer engineering developer devrel advocate architect designer researcher scientist manager director founder co-founder co-creator creator writer author editor specialist analyst consultant advisor investor technologist blackbelt intern fellow partner president vp svp evp cto ceo cpo cfo coo cio ciso tlm gtm ux ui bizops devops sre marketing community operations infrastructure platform solutions relations communications management analytics security cloud research contributor product program quant graphics frontend backend fullstack full-stack systems hardware distinguished principal staff senior chief head lead member office host institute university labs lab ltd inc llc corp google stripe shopify anthropic openai software technical associate vice assistant data machine tech design mobile web"
+const AUTHOR_ORGS: str = "team teams group community committee council division department collective coalition writers blog developers engineering staff newsroom press foundation"
+const AUTHOR_MONTHS: str = "jan january feb february mar march apr april may jun june jul july aug august sep sept september oct october nov november dec december"
+const AUTHOR_LABELS: str = "written authored co-authored posted published presented created updated contributed article blog post story essay reported interview"
+
+fn trim_end_char(s: str, ch: u8) -> str {
+    let n = s.len()
+    while n > 0u64 && s.byte(n - 1u64) == ch {
+        n = n - 1u64
+    }
+    if n == s.len() { return s.clone() }
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(b.view_of()[0u64..n])
+    out.into_str_lossy()
+}
+
+fn trim_edge_chars(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let bv = b.view_of()
+    let start: u64 = 0u64
+    let end = bv.len()
+    while start < end {
+        let (c, step) = decode_utf8_at(bv, start)
+        if step == 0u64 { break }
+        if c == 32u32 || c == 45u32 || c == 58u32 || c == 47u32 || c == 34u32 || c == 0x201Cu32 || c == 0x201Du32 || c == 39u32 {
+            start = start + step
+        } else { break }
+    }
+    while end > start {
+        // Walk back from end by finding previous scalar start.
+        let p = end - 1u64
+        while p > start && (bv[p] & 0xC0u8) == 0x80u8 { p = p - 1u64 }
+        let (c, _) = decode_utf8_at(bv, p)
+        if c == 32u32 || c == 45u32 || c == 58u32 || c == 47u32 || c == 34u32 || c == 0x201Cu32 || c == 0x201Du32 || c == 39u32 {
+            end = p
+        } else { break }
+    }
+    if start == 0u64 && end == bv.len() { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    out.push_bytes(bv[start..end])
+    out.into_str_lossy()
+}
+
+fn word_in_list(list: str, word: str) -> bool {
+    let target = std.text.ascii_lower_str(trim_end_char(word, 46u8))
+    if target.is_empty() { return false }
+    let items = list.split(" ")
+    for i in 0u64..items.len() {
+        if items[i] == target { return true }
+    }
+    false
+}
+
+fn first_scalar_of(s: str) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let b = std.bytes.of_str(s)
+    let (c, step) = decode_utf8_at(b.view_of(), 0u64)
+    if step == 0u64 { .None } else { .Some(c) }
+}
+
+fn is_ascii_upper_word(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 65u8 || b > 90u8 { return false }
+    }
+    true
+}
+
+fn is_avatar_token(s: str, rest: str) -> bool {
+    if word_in_list("xx zz na n/a -- ??", s) { return true }
+    if s.len() < 2u64 || s.len() > 3u64 || !is_ascii_upper_word(s) { return false }
+    let words = split_ws_unicode(rest)
+    let matched: u64 = 0u64
+    for i in 0u64..words.len() {
+        let w = words[i]
+        if std.text.ascii_lower_str(w) == "by" { continue }
+        if matched >= s.len() { break }
+        let .Some(fc) = first_scalar_of(w) else { continue }
+        if fc != s.byte(matched).to_u32() { return false }
+        matched = matched + 1u64
+    }
+    matched == s.len()
+}
+
+fn author_replace_triple_space(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let bv = b.view_of()
+    let out = std.bytes.Bytes.with_capacity(bv.len())
+    let i: u64 = 0u64
+    while i < bv.len() {
+        if i + 2u64 < bv.len() && bv[i] == 32u8 && bv[i + 1u64] == 32u8 && bv[i + 2u64] == 32u8 {
+            out.push_str(" | ")
+            i = i + 3u64
+        } else {
+            out.push_byte(bv[i])
+            i = i + 1u64
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+fn author_clean(s: str) -> str {
+    let stripped = std.bytes.Bytes.with_capacity(s.len())
+    let sb = std.bytes.of_str(s)
+    let sv = sb.view_of()
+    let pos: u64 = 0u64
+    while pos < sv.len() {
+        let hit: Option<u64> = .None
+        if pos + 4u64 <= sv.len() {
+            for k in pos..(sv.len() - 3u64) {
+                if sv[k] == 60u8 && sv[k + 1u64] == 33u8 && sv[k + 2u64] == 45u8 && sv[k + 3u64] == 45u8 {
+                    hit = .Some(k)
+                    break
+                }
+            }
+        }
+        let .Some(cs) = hit else {
+            stripped.push_bytes(sv[pos..sv.len()])
+            break
+        }
+        let ce: Option<u64> = .None
+        if cs + 7u64 <= sv.len() {
+            for k in (cs + 4u64)..(sv.len() - 2u64) {
+                if sv[k] == 45u8 && sv[k + 1u64] == 45u8 && sv[k + 2u64] == 62u8 {
+                    ce = .Some(k + 3u64)
+                    break
+                }
+            }
+        }
+        let .Some(end_c) = ce else {
+            stripped.push_bytes(sv[pos..sv.len()])
+            break
+        }
+        stripped.push_bytes(sv[pos..cs])
+        stripped.push_byte(32u8)
+        pos = end_c
+    }
+    let clean_s = stripped.into_str_lossy()
+    let cb = std.bytes.of_str(clean_s)
+    let cv = cb.view_of()
+    let out = std.bytes.Bytes.with_capacity(cv.len())
+    let depth: u64 = 0u64
+    let prev: u32 = 32u32
+    let i: u64 = 0u64
+    while i < cv.len() {
+        let (rc, step) = decode_utf8_at(cv, i)
+        if step == 0u64 { break }
+        i = i + step
+        let .Some(c) = author_visible(rc) else { continue }
+        if c == 40u32 {
+            depth = depth + 1u64
+        } else if c == 41u32 {
+            if depth > 0u64 { depth = depth - 1u64 }
+            out.push_byte(32u8)
+        } else if depth == 0u64 && !(prev == 39u32 && c == 39u32) {
+            if is_unicode_lower(prev) && (is_unicode_upper(c) || (c >= 48u32 && c <= 57u32)) {
+                let cur_s = std.text.from_utf8_lossy(out.view_of())
+                let ws = split_ws_unicode(cur_s)
+                let last_w = if ws.is_empty() { "" } else { ws[ws.len() - 1u64] }
+                if std.text.ascii_lower_str(last_w) == "by" || (c >= 48u32 && c <= 57u32) {
+                    out.push_byte(32u8)
+                }
+            }
+            if c == 91u32 || c == 93u32 {
+                out.push_byte(32u8)
+            } else if c == 59u32 || c == 0x2022u32 || c == 0xB7u32 || c == 124u32
+                || c == 0x2014u32 || c == 0x2013u32 || c == 44u32 || c == 38u32
+            {
+                out.push_byte(32u8)
+                push_utf8_scalar(mut out, c)
+                out.push_byte(32u8)
+            } else {
+                push_utf8_scalar(mut out, c)
+            }
+        }
+        prev = c
+    }
+    let res = out.into_str_lossy()
+    author_replace_triple_space(res)
+}
+
+fn has_any_alpha(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    let bv = b.view_of()
+    let i: u64 = 0u64
+    while i < bv.len() {
+        let (c, step) = decode_utf8_at(bv, i)
+        if step == 0u64 { break }
+        if is_unicode_alpha(c) { return true }
+        i = i + step
+    }
+    false
+}
+
+fn finish_author(mut words: Vec<str>, mut names: Vec<str>) {
+    let raw = std.text.join(std.mem.take(mut words), " ")
+    let name = trim_edge_chars(raw)
+    let parts = split_ws_unicode(name)
+    let last = if parts.is_empty() { "" } else { parts[parts.len() - 1u64] }
+    if last.len() > 2u64 && !word_in_list("jr sr dr mr ms mrs", last) {
+        name = trim_end_char(name, 46u8)
+    }
+    let lower = to_lower_unicode(name)
+    let lparts = split_ws_unicode(lower)
+    let first = if lparts.is_empty() { "" } else { lparts[0] }
+    let count = lparts.len()
+    if !has_any_alpha(name) || name.contains(":") { return }
+    if word_in_list("author authors name by guest share permalink comments follow subscribe linkedin twitter github x website blog s or and phd ph.d m.d md mba msc m.sc ms bsc cfa cissp pe esq", lower) { return }
+    if word_in_list("he she they i we it originally previously currently former who bookmark tags", first) { return }
+    if count >= 4u64 && word_in_list("how why what when where building extending introducing meet using scaling understanding getting learning making writing running testing deploying inside designing optimizing migrating exploring debugging", first) { return }
+    if count >= 6u64 {
+        let stop_n: u64 = 0u64
+        for i in 0u64..lparts.len() {
+            if word_in_list("the a an to for with from into that which their your our how as at on in is are was were about who", lparts[i]) {
+                stop_n = stop_n + 1u64
+            }
+        }
+        if stop_n >= 2u64 { return }
+    }
+    names.push(move name)
+}
+
+fn starts_with_digit_u(s: str) -> bool {
+    match first_scalar_of(s) {
+        .Some(c) => c >= 48u32 && c <= 57u32,
+        .None => false,
+    }
+}
+
+fn parse_line_names(raw_line: str, mut names: Vec<str>) -> bool {
+    let line = raw_line.clone()
+    let colon_opt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound { .. } => .None }
+    if colon_opt is .Some(ci) {
+        let lb = std.bytes.of_str(line)
+        let lv = lb.view_of()
+        let ib = std.bytes.Bytes.with_capacity(ci)
+        ib.push_bytes(lv[0u64..ci])
+        let intro = ib.into_str_lossy()
+        let iws = split_ws_unicode(intro)
+        let last_i = if iws.is_empty() { "" } else { iws[iws.len() - 1u64] }
+        if word_in_list("author authors by contributor contributors team labs lab group org", last_i) {
+            let tb = std.bytes.Bytes.with_capacity(lv.len() - ci - 1u64)
+            tb.push_bytes(lv[(ci + 1u64)..lv.len()])
+            line = tb.into_str_lossy()
+        }
+    }
+    let lower = std.text.ascii_lower_str(line)
+    if lower.contains("this entry was posted") {
+        let by_pos: Option<u64> = .None
+        if lower.len() >= 4u64 {
+            for k in 0u64..(lower.len() - 3u64) {
+                if lower.byte(k) == 32u8 && lower.byte(k + 1u64) == 98u8 && lower.byte(k + 2u64) == 121u8 && lower.byte(k + 3u64) == 32u8 {
+                    by_pos = .Some(k)
+                }
+            }
+        }
+        if by_pos is .Some(bp) {
+            let lb = std.bytes.of_str(line)
+            let lv = lb.view_of()
+            let tb = std.bytes.Bytes.with_capacity(lv.len() - bp - 4u64)
+            tb.push_bytes(lv[(bp + 4u64)..lv.len()])
+            let tail = tb.into_str_lossy()
+            let dot_opt: Option<u64> = try { .Some(tail.find(". ")?) } catch { std.NotFound { .. } => .None }
+            if dot_opt is .Some(dp) {
+                let db = std.bytes.of_str(tail)
+                let outb = std.bytes.Bytes.with_capacity(dp)
+                outb.push_bytes(db.view_of()[0u64..dp])
+                line = outb.into_str_lossy()
+            } else {
+                line = move tail
+            }
+        }
+    }
+    let tokens = split_ws_unicode(line)
+    let words: Vec<str> = []
+    let skip = false
+    let role = false
+    let comma = false
+    let org = !tokens.is_empty() && word_in_list(AUTHOR_ORGS, tokens[tokens.len() - 1u64])
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let raw = tokens[i]
+        i = i + 1u64
+        let next = if i < tokens.len() { tokens[i] } else { "" }
+        let w = trim_end_char(raw, 58u8)
+        if (word_in_list("reviewed edited proofread fact-checked", w) && word_in_list("by", next))
+            || word_in_list("thanks grateful leadership who", w)
+            || (word_in_list("special", w) && word_in_list("thanks", next))
+            || (word_in_list("with", w) && word_in_list("special thanks help contributions additional valuable", next))
+            || (word_in_list("is was works leads manages builds focuses joined serves writes oversees runs", w) && !words.is_empty())
+            || (word_in_list("contributor contributors", w) && !words.is_empty())
+        {
+            finish_author(mut words, mut names)
+            return true
+        }
+        if word_in_list(", ; • · | / & and - — –", raw) && !(org && word_in_list("and &", raw)) {
+            finish_author(mut words, mut names)
+            comma = raw == "," && role
+            skip = false
+            role = false
+            continue
+        }
+        if word_in_list("by par", w) {
+            let has_lbl = for wi in 0u64..words.len() {
+                if word_in_list(AUTHOR_LABELS, words[wi]) { break true }
+            } else {
+                false
+            }
+            if skip || has_lbl {
+                words.clear()
+            }
+            skip = false
+            continue
+        }
+        if skip || raw.contains("@") || raw.starts_with("https://") || raw.starts_with("http://")
+            || raw.starts_with("www.") || raw.starts_with("bsky:")
+        {
+            continue
+        }
+        if words.is_empty() {
+            let rest_line = if line.starts_with(raw) {
+                let lb = std.bytes.of_str(line)
+                let tb = std.bytes.Bytes.with_capacity(lb.len() - raw.len())
+                tb.push_bytes(lb.view_of()[raw.len()..lb.len()])
+                tb.into_str_lossy()
+            } else { "" }
+            if (word_in_list("about the author authors name contributors contributor // :", w) && !org)
+                || is_avatar_token(w, rest_line)
+            {
+                continue
+            }
+        }
+        if (word_in_list("posted published updated date edited", w) && !word_in_list("by", next))
+            || (word_in_list("on le", w) && (word_in_list(AUTHOR_MONTHS, next) || starts_with_digit_u(next)))
+            || (word_in_list(AUTHOR_MONTHS, w) && starts_with_digit_u(next))
+            || starts_with_digit_u(raw)
+            || raw.starts_with("+")
+            || (word_in_list("a an", w) && word_in_list("min minute hour hr", next))
+        {
+            finish_author(mut words, mut names)
+            skip = true
+            continue
+        }
+        if !org && (word_in_list(AUTHOR_ROLES, w) || word_in_list("at @", w)
+            || (comma && (next.is_empty() || next == ",")))
+        {
+            finish_author(mut words, mut names)
+            role = true
+            skip = true
+            continue
+        }
+        if !word_in_list("guest", w) {
+            words.push(raw.clone())
+        }
+    }
+    finish_author(mut words, mut names)
+    false
+}
+
+pub fn parse_authors(s: str) -> Vec<str> {
+    let text = author_clean(s)
+    let raw_lines = text.split("\n")
+    let lines: Vec<str> = []
+    for i in 0u64..raw_lines.len() {
+        let t = trim_js(raw_lines[i])
+        if !t.is_empty() { lines.push(move t) }
+    }
+    let names: Vec<str> = []
+    let secondary: Vec<u64> = []
+    for li in 0u64..lines.len() {
+        let line = lines[li]
+        if li + 1u64 < lines.len() && is_avatar_token(line, lines[li + 1u64]) {
+            continue
+        }
+        let low = std.text.ascii_lower_str(line)
+        if low == "technical editor" || low == "technical reviewer" || low == "copy editor"
+            || low == "reviewer" || low == "contributor"
+        {
+            if !names.is_empty() {
+                secondary.push(names.len() - 1u64)
+            }
+            continue
+        }
+        if parse_line_names(line, mut names) {
+            break
+        }
+    }
+    // Deduplicate secondary indices count matching HashSet.
+    let sec_flags: Vec<bool> = Vec.with_capacity(names.len())
+    for _ in 0u64..names.len() { sec_flags.push(false) }
+    let sec_count: u64 = 0u64
+    for si in 0u64..secondary.len() {
+        let idx = secondary[si]
+        if !sec_flags[idx] {
+            sec_flags[idx] = true
+            sec_count = sec_count + 1u64
+        }
+    }
+    let all_secondary = sec_count == names.len()
+    let seen: std.Map<str, bool> = std.Map.new()
+    let out: Vec<str> = []
+    for i in 0u64..names.len() {
+        if !all_secondary && sec_flags[i] { continue }
+        let k = author_key(names[i])
+        if seen.contains_str(k) { continue }
+        let _ = seen.put(move k, true)
+        out.push(names[i].clone())
+    }
+    out
+}

@@ -1,0 +1,19 @@
+namespace core;
+
+test "authors parses credits and skips reviewers and avatars" {
+    let a = parse_authors("By Jane Doe, Senior Engineer and Sam Lee | 3 min read")
+    assert(a.len() == 2u64)
+    assert(a[0] == "Jane Doe")
+    assert(a[1] == "Sam Lee")
+
+    let b = parse_authors("JD\nJane Doe (@janed)\nReviewed by Sam")
+    assert(b.len() == 1u64)
+    assert(b[0] == "Jane Doe")
+}
+
+test "authors stable keys fold diacritics and deduplicate" {
+    assert(author_key("Łüß O’Neil 李") == "luss o neil 李")
+    let c = parse_authors("Renée; Renee")
+    assert(c.len() == 1u64)
+    assert(c[0] == "Renée")
+}

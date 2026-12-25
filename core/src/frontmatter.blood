@@ -1,0 +1,161 @@
+namespace core;
+
+// Opt-in YAML frontmatter serializer for Markdown outputs.
+
+fn push_hex4_lower(mut out: std.bytes.Bytes, v: u32) {
+    let hex = "0123456789abcdef"
+    out.push_byte(hex.byte(((v >> 12u32) & 15u32).to_u64()))
+    out.push_byte(hex.byte(((v >> 8u32) & 15u32).to_u64()))
+    out.push_byte(hex.byte(((v >> 4u32) & 15u32).to_u64()))
+    out.push_byte(hex.byte((v & 15u32).to_u64()))
+}
+
+fn quote_yaml(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 2u64)
+    out.push_byte(34u8)
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let (c, step) = decode_utf8_at(bytes.view_of(), i)
+        if step == 0u64 { break }
+        if c == 34u32 { out.push_str("\\\"") }
+        else if c == 92u32 { out.push_str("\\\\") }
+        else if c == 8u32 { out.push_str("\\b") }
+        else if c == 12u32 { out.push_str("\\f") }
+        else if c == 10u32 { out.push_str("\\n") }
+        else if c == 13u32 { out.push_str("\\r") }
+        else if c == 9u32 { out.push_str("\\t") }
+        else if c < 0x20u32
+            || (c >= 0x7Fu32 && c <= 0x9Fu32)
+            || c == 0x2028u32 || c == 0x2029u32
+            || c == 0xFFFEu32 || c == 0xFFFFu32
+        {
+            out.push_str("\\u")
+            push_hex4_lower(mut out, c)
+        } else {
+            push_utf8_scalar(mut out, c)
+        }
+        i = i + step
+    }
+    out.push_byte(34u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+fn parse_shareable_url(raw: str) -> Option<(str, str)> {
+    let bytes = std.bytes.of_str(raw)
+    let bv = bytes.view_of()
+    let after: u64 = if eq_ci_at_u(bv, 0u64, "http://") {
+        7u64
+    } else if eq_ci_at_u(bv, 0u64, "https://") {
+        8u64
+    } else {
+        return .None
+    }
+    let auth_end = bv.len()
+    for i in after..bv.len() {
+        if bv[i] == 47u8 || bv[i] == 63u8 || bv[i] == 35u8 {
+            auth_end = i
+            break
+        }
+    }
+    if auth_end <= after {
+        return .None
+    }
+    for i in after..auth_end {
+        if bv[i] == 64u8 {
+            // Reject embedded credentials
+            return .None
+        }
+    }
+    let host_end = auth_end
+    if bv[after] == 91u8 {
+        // IPv6 literal [...]
+        let close = for i in (after + 1u64)..auth_end {
+            if bv[i] == 93u8 { break i }
+        } else {
+            return .None
+        }
+        host_end = close + 1u64
+    } else {
+        for i in after..auth_end {
+            if bv[i] == 58u8 {
+                host_end = i
+                break
+            }
+        }
+    }
+    if host_end <= after {
+        return .None
+    }
+    let hbuf = std.bytes.Bytes.with_capacity(host_end - after)
+    for i in after..host_end {
+        let b = bv[i]
+        hbuf.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    let host = try { hbuf.to_str()? } catch { std.Malformed { .. } => return .None }
+    .Some((raw.clone(), move host))
+}
+
+fn eq_ci_at_u(bytes: [u8], pos: u64, lit: str) -> bool {
+    let n = lit.len()
+    if pos > bytes.len() || bytes.len() - pos < n {
+        return false
+    }
+    for i in 0u64..n {
+        let a = bytes[pos + i]
+        let b = lit.byte(i)
+        let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if la != lb { return false }
+    }
+    true
+}
+
+pub fn prepend_frontmatter(
+    result: FullExtractResult,
+    url: Option<str>,
+    word_source: str,
+    markdown: str,
+) -> str {
+    let header = std.bytes.Bytes.new()
+    header.push_str("---\n")
+    if result.title is .Some(t) {
+        if !t.is_empty() {
+            header.push_str("title: ")
+            header.push_str(quote_yaml(t))
+            header.push_byte(10u8)
+        }
+    }
+    if !result.authors.is_empty() {
+        let joined = std.text.join(result.authors, ", ")
+        header.push_str("author: ")
+        header.push_str(quote_yaml(joined))
+        header.push_byte(10u8)
+    }
+    if result.date is .Some(d) {
+        if !d.is_empty() {
+            header.push_str("published: ")
+            header.push_str(quote_yaml(d))
+            header.push_byte(10u8)
+        }
+    }
+    if url is .Some(u) {
+        if parse_shareable_url(u) is .Some((source, domain)) {
+            header.push_str("source: ")
+            header.push_str(quote_yaml(source))
+            header.push_byte(10u8)
+            header.push_str("domain: ")
+            header.push_str(quote_yaml(domain))
+            header.push_byte(10u8)
+        }
+    }
+    header.push_str("word_count: ")
+    header.push_u64(count_ws_words(word_source))
+    header.push_str("\n---\n\n")
+    header.push_str(markdown)
+    try { header.to_str()? } catch { std.Malformed { .. } => markdown.clone() }
+}
+
+pub fn with_frontmatter(result: FullExtractResult, url: Option<str>, markdown: str) -> str {
+    prepend_frontmatter(result, url, markdown, markdown)
+}

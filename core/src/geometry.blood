@@ -1,0 +1,206 @@
+namespace core;
+
+// DOM geometry context features (columns 438..467). Exact port of WebSift geometry.rs.
+
+fn geo_flag(v: bool) -> f64 {
+    if v { 1.0 } else { 0.0 }
+}
+
+fn geo_is_label(s: str) -> bool {
+    let t = std.text.ascii_lower_str(s)
+    let prefixes: Vec<str> = [
+        "related", "you may also", "you might also", "read more", "read also",
+        "subscribe", "sign up", "more from", "more like", "share this",
+        "share on", "recommended", "advertisement",
+    ]
+    for i in 0u64..prefixes.len() {
+        let p = prefixes[i]
+        if t.starts_with(p) {
+            if t.len() == p.len() { return true }
+            let nb = t.byte(p.len())
+            let is_word = (nb >= 97u8 && nb <= 122u8) || (nb >= 48u8 && nb <= 57u8) || nb == 95u8
+            if !is_word { return true }
+        }
+    }
+    false
+}
+
+pub fn geo_tag_counts(doc: Document) -> (f64, f64) {
+    let d = doc.nodes.view_of()
+    let body: u64 = 0u64
+    for i in 0u64..d.len() {
+        if d[i].tag == "body" {
+            body = i
+            break
+        }
+    }
+    let articles: f64 = 0.0
+    let times: f64 = 0.0
+    let end = if !d.is_empty() { d[body].end } else { 0u64 }
+    for i in body..end {
+        if d[i].skip { continue }
+        if d[i].tag == "article" {
+            articles = articles + 1.0
+        } else if d[i].tag == "time" {
+            times = times + 1.0
+        }
+    }
+    (std.f64.log1p(articles), std.f64.log1p(times))
+}
+
+fn geo_has_any(cls: str, keys: [str]) -> f64 {
+    for i in 0u64..keys.len() {
+        if cls.contains(keys[i]) { return 1.0 }
+    }
+    0.0
+}
+
+fn geo_has_pair(cls: str, a: str, z: str) -> bool {
+    let cb = std.bytes.of_str(cls)
+    let cv = cb.view_of()
+    let ab = a.len()
+    let zb = z.len()
+    if cv.len() < ab + 1u64 + zb { return false }
+    let limit = cv.len() - ab - 1u64 - zb + 1u64
+    for pos in 0u64..limit {
+        let match_a = for k in 0u64..ab {
+            if cv[pos + k] != a.byte(k) { break false }
+        } else {
+            true
+        }
+        if !match_a { continue }
+        // Match Rust cls[pos+a.len()..].get(1..).is_some_and(|t| t.starts_with(z))
+        // Ensure byte at pos+ab is single-byte ASCII (valid char boundary at pos+ab+1).
+        let sep_b = cv[pos + ab]
+        if sep_b >= 128u8 { continue }
+        let zs = pos + ab + 1u64
+        let match_z = for k in 0u64..zb {
+            if cv[zs + k] != z.byte(k) { break false }
+        } else {
+            true
+        }
+        if match_z { return true }
+    }
+    false
+}
+
+fn geo_ends_punct(s: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    let sv = sb.view_of()
+    if sv.is_empty() { return false }
+    // Check last UTF-8 scalar.
+    let c: u32 = 0u32
+    let i: u64 = 0u64
+    while i < sv.len() {
+        let (ch, step) = decode_utf8_at(sv, i)
+        if step == 0u64 { break }
+        c = ch
+        i = i + step
+    }
+    c == 46u32 || c == 33u32 || c == 63u32 || c == 0x201Du32 || c == 0x2019u32 || c == 34u32 || c == 0x3002u32
+}
+
+pub fn geo_fill(doc: Document, ids: [u64], blocks: [Block], mut rows: Vec<Vec<f64>>) {
+    let d = doc.nodes.view_of()
+    let n_nodes = d.len()
+    let sw: Vec<u64> = Vec.with_capacity(n_nodes)
+    let sl: Vec<u64> = Vec.with_capacity(n_nodes)
+    let sp: Vec<u64> = Vec.with_capacity(n_nodes)
+    let sn: Vec<u64> = Vec.with_capacity(n_nodes)
+    let sc: Vec<u64> = Vec.with_capacity(n_nodes)
+    for _ in 0u64..n_nodes {
+        sw.push(0u64)
+        sl.push(0u64)
+        sp.push(0u64)
+        sn.push(0u64)
+        sc.push(0u64)
+    }
+    let total: u64 = 0u64
+    for bi in 0u64..ids.len() {
+        let id = ids[bi]
+        let b = blocks[bi]
+        let w = b.word_count
+        let is_prose = w >= 12u64 && !b.context.in_nav && !b.context.is_hidden
+            && b.link_word_count.to_f64() < w.to_f64() * 0.35
+        let pv: u64 = if is_prose { w } else { 0u64 }
+        let pc: u64 = if is_prose { 1u64 } else { 0u64 }
+        total = total + pv
+        let cur = id
+        for _ in 0u64..7u64 {
+            sw[cur] = sw[cur] + w
+            sl[cur] = sl[cur] + b.link_word_count
+            sp[cur] = sp[cur] + pv
+            sn[cur] = sn[cur] + 1u64
+            sc[cur] = sc[cur] + pc
+            let par = d[cur].parent
+            if par == 0u64 { break }
+            cur = par
+        }
+    }
+    let total_f: f64 = (if total > 1u64 { total } else { 1u64 }).to_f64()
+    let related_keys: Vec<str> = [
+        "related", "recommend", "latest", "trending", "popular", "newsletter", "promo",
+        "sidebar", "widget", "breadcrumb", "dialog", "cookie", "carousel", "gallery",
+        "advert", "footer", "more-post",
+    ]
+    let caption_keys: Vec<str> = ["caption", "credit", "photo", "image", "figure"]
+    let author_keys: Vec<str> = ["author", "byline", "publish", "metadata", "contributor"]
+    let depths: Vec<u64> = [1u64, 2u64, 4u64, 6u64]
+    let n_blocks = ids.len()
+    for i in 0u64..n_blocks {
+        let id = ids[i]
+        let b = blocks[i]
+        let anc: Vec<u64> = [id, id, id, id, id, id, id]
+        let article = false
+        let cbuf = std.bytes.Bytes.new()
+        let cur = id
+        for k in 0u64..7u64 {
+            for fill_k in k..7u64 { anc[fill_k] = cur }
+            if d[cur].tag == "article" { article = true }
+            if k < 5u64 {
+                cbuf.push_str(d[cur].attr("class"))
+                cbuf.push_byte(32u8)
+                cbuf.push_str(d[cur].attr("id"))
+                cbuf.push_byte(32u8)
+            }
+            let par = d[cur].parent
+            if par == 0u64 { break }
+            cur = par
+        }
+        let cls_raw = cbuf.into_str_lossy()
+        let cls = std.text.ascii_lower_str(cls_raw)
+        for di in 0u64..4u64 {
+            let aid = anc[depths[di]]
+            let w = sw[aid]
+            let wf: f64 = (if w > 1u64 { w } else { 1u64 }).to_f64()
+            let nf: f64 = (if sn[aid] > 1u64 { sn[aid] } else { 1u64 }).to_f64()
+            let base_col = 438u64 + di * 5u64
+            rows[i][base_col] = std.f64.log1p(w.to_f64())
+            rows[i][base_col + 1u64] = sl[aid].to_f64() / wf
+            rows[i][base_col + 2u64] = sp[aid].to_f64() / total_f
+            rows[i][base_col + 3u64] = std.f64.log1p(sn[aid].to_f64())
+            rows[i][base_col + 4u64] = sc[aid].to_f64() / nf
+        }
+        let content = cls.contains("richtext") || cls.contains("prose")
+            || geo_has_pair(cls, "article", "body")
+            || geo_has_pair(cls, "entry", "content")
+            || geo_has_pair(cls, "post", "content")
+            || geo_has_pair(cls, "story", "body")
+            || geo_has_pair(cls, "rich", "text")
+            || geo_has_pair(cls, "article", "content")
+            || geo_has_pair(cls, "post", "body")
+            || geo_has_pair(cls, "content", "body")
+            || geo_has_pair(cls, "article", "text")
+        let prev_sib = i > 0u64 && d[ids[i - 1u64]].parent == d[id].parent
+        let next_sib = i + 1u64 < n_blocks && d[ids[i + 1u64]].parent == d[id].parent
+        rows[i][458u64] = geo_has_any(cls, related_keys.view_of())
+        rows[i][459u64] = geo_flag(content)
+        rows[i][460u64] = geo_has_any(cls, caption_keys.view_of())
+        rows[i][461u64] = geo_has_any(cls, author_keys.view_of())
+        rows[i][462u64] = geo_flag(geo_is_label(b.text))
+        rows[i][463u64] = geo_flag(geo_ends_punct(b.text))
+        rows[i][464u64] = geo_flag(article)
+        rows[i][465u64] = geo_flag(prev_sib)
+        rows[i][466u64] = geo_flag(next_sib)
+    }
+}

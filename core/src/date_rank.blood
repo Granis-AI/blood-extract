@@ -1,0 +1,515 @@
+namespace core;
+
+// Date evidence extraction and 52-column Tiny date ranker.
+// Exact port of WebSift date_rank.rs.
+
+pub struct DatePrediction {
+    iso: Option<str>,
+    blocks: Vec<u64>,
+}
+
+fn d_flag(b: bool) -> f32 { if b { 1.0f32 } else { 0.0f32 } }
+
+fn iso_day(iso: str) -> i32 {
+    let parts = iso.split("-")
+    let y: i32 = if parts.len() > 0u64 {
+        try { std.num.parse_i32(parts[0])? } catch { std.Malformed { .. } | std.Overflow { .. } => 0i32 }
+    } else { 0i32 }
+    let m: i32 = if parts.len() > 1u64 {
+        try { std.num.parse_i32(parts[1])? } catch { std.Malformed { .. } | std.Overflow { .. } => 0i32 }
+    } else { 0i32 }
+    let d: i32 = if parts.len() > 2u64 {
+        try { std.num.parse_i32(parts[2])? } catch { std.Malformed { .. } | std.Overflow { .. } => 0i32 }
+    } else { 0i32 }
+    let my: i32 = y - (if m < 3i32 { 1i32 } else { 0i32 })
+    my * 365i32 + my / 4i32 + (153i32 * ((m + 9i32) % 12i32) + 2i32) / 5i32 + d
+}
+
+fn abs_diff_i32(a: i32, b: i32) -> i32 {
+    if a >= b { a - b } else { b - a }
+}
+
+struct DateCandidate {
+    iso: str,
+    f: Vec<f32>,
+    shown: bool,
+    near: bool,
+    blocks: Vec<u64>,
+}
+
+fn default_date_cand(iso: str) -> DateCandidate {
+    let f = make_zero_f32(52u64)
+    f[24] = 1.0f32
+    f[29] = 1.0f32
+    DateCandidate { iso: iso.clone(), f: move f, shown: false, near: false, blocks: [] }
+}
+
+fn ensure_date_cand(mut items: Vec<DateCandidate>, mut index: std.Map<str, u64>, iso: str) -> u64 {
+    if index.lookup_str(iso) is .Some(idx) {
+        return idx
+    }
+    let idx = items.len()
+    let _ = index.put(iso.clone(), idx)
+    items.push(default_date_cand(iso))
+    idx
+}
+
+fn is_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+fn collect_date_attrs(
+    doc: Document,
+    x: FeatureInput,
+    mut items: Vec<DateCandidate>,
+    mut index: std.Map<str, u64>,
+) {
+    let d = doc.nodes.view_of()
+    let lookup: Vec<i64> = []
+    let attrs_to_check: Vec<str> = [
+        "datetime", "data-date", "data-datetime", "data-time", "data-timestamp",
+        "data-published", "data-publish-date", "data-published-date", "data-updated-date",
+        "data-modified-date", "data-created-date", "pubdate", "content",
+    ]
+    for id in 0u64..d.len() {
+        let n = d[id]
+        if n.attrs.is_empty() && n.tag != "time" { continue }
+        let is_time = n.tag == "time"
+        let ip = std.text.ascii_lower_str(n.attr("itemprop"))
+        let published = ip.contains("datepublished") || ip.contains("datecreated")
+        let modified = ip.contains("datemodified")
+        let has_dt_attr = for ai in 0u64..n.attrs.len() {
+            let k = n.attrs[ai].0
+            if k == "datetime" || k == "pubdate" || k.starts_with("data-") {
+                break true
+            }
+        } else {
+            false
+        }
+        if !is_time && !published && !modified && !has_dt_attr { continue }
+        let sources: Vec<(str, str)> = []
+        for ai in 0u64..attrs_to_check.len() {
+            let attr = attrs_to_check[ai]
+            if attr == "content" && !published && !modified { continue }
+            let raw = n.attr(attr)
+            if !raw.is_empty() {
+                if normalize_date(raw) is .Some(iso) {
+                    sources.push((move iso, attr.clone()))
+                }
+            }
+        }
+        if !n.attr("data-year").is_empty() && !n.attr("data-day").is_empty() {
+            let raw = "${n.attr("data-year")}-${n.attr("data-month")}-${n.attr("data-day")}"
+            if normalize_date(raw) is .Some(iso) {
+                sources.push((move iso, "data-year"))
+            }
+        }
+        let visible_text = if n.end - id <= 256u64 && (is_time || published || modified) {
+            spaced_node(d, id)
+        } else { "" }
+        if !visible_text.is_empty() {
+            if normalize_date(visible_text) is .Some(iso) {
+                let dup = for si in 0u64..sources.len() {
+                    if sources[si].0 == iso { break true }
+                } else {
+                    false
+                }
+                if !dup { sources.push((move iso, "")) }
+            }
+        }
+        if sources.is_empty() { continue }
+        if lookup.is_empty() {
+            for _ in 0u64..d.len() { lookup.push(-1i64) }
+            for bi in 0u64..x.ids.len() {
+                lookup[x.ids[bi]] = bi.to_i64()
+            }
+        }
+        let anc = id
+        let has_blk = false
+        let blk_i: u64 = 0u64
+        for _ in 0u64..7u64 {
+            let hit = lookup[anc]
+            if hit >= 0i64 {
+                has_blk = true
+                blk_i = hit.to_u64()
+                break
+            }
+            anc = d[anc].parent
+        }
+        if !has_blk && !x.ids.is_empty() {
+            for bi in 0u64..x.ids.len() {
+                if x.ids[bi] >= id {
+                    has_blk = true
+                    blk_i = bi
+                    break
+                }
+            }
+            if !has_blk {
+                has_blk = true
+                blk_i = x.ids.len() - 1u64
+            }
+        }
+        let cls = std.text.ascii_lower_str(n.attr("class"))
+        for si in 0u64..sources.len() {
+            let (iso, attr) = sources[si]
+            let ci = ensure_date_cand(mut items, mut index, iso)
+            if !n.ctx.is_hidden { items[ci].shown = true }
+            items[ci].f[0] = items[ci].f[0] + 1.0f32
+            if is_time { items[ci].f[1] = 1.0f32 }
+            if attr == "datetime" { items[ci].f[2] = 1.0f32 }
+            if !attr.is_empty() && attr != "datetime" { items[ci].f[3] = 1.0f32 }
+            if published { items[ci].f[4] = 1.0f32 }
+            if modified { items[ci].f[5] = 1.0f32 }
+            if n.ctx.in_article { items[ci].f[12] = 1.0f32 }
+            if n.ctx.in_header { items[ci].f[14] = 1.0f32 }
+            if n.ctx.in_footer { items[ci].f[15] = 1.0f32 }
+            if n.ctx.in_nav { items[ci].f[18] = 1.0f32 }
+            if n.code { items[ci].f[21] = 1.0f32 }
+            if published || cls.contains("publish") || attr.contains("publish") { items[ci].f[30] = 1.0f32 }
+            if modified || cls.contains("updated") || attr.contains("updated") || attr.contains("modified") { items[ci].f[31] = 1.0f32 }
+            let aval = n.attr(attr)
+            if (aval.len() == 10u64 || aval.len() == 13u64) && is_all_ascii_digits(aval) { items[ci].f[37] = 1.0f32 }
+            if is_time && visible_text.is_empty() { items[ci].f[38] = 1.0f32 }
+            items[ci].f[46] = 1.0f32
+            if has_blk {
+                items[ci].blocks.push(blk_i)
+                if x.rows[blk_i][46] < items[ci].f[29] { items[ci].f[29] = x.rows[blk_i][46] }
+                if x.cards[blk_i] { items[ci].f[20] = 1.0f32 }
+                if x.has_heading {
+                    if blk_i == x.heading { items[ci].f[22] = 1.0f32 }
+                    let hd = abs_diff_u64(blk_i, x.heading).to_f32() / 50.0f32
+                    if hd < items[ci].f[24] { items[ci].f[24] = hd }
+                    if blk_i < x.heading { items[ci].f[25] = 1.0f32 }
+                    if blk_i > x.heading { items[ci].f[26] = 1.0f32 }
+                    if blk_i > x.heading && blk_i <= x.heading + 8u64 { items[ci].near = true }
+                }
+                if x.has_prose {
+                    if blk_i <= x.prose_start { items[ci].f[27] = 1.0f32 }
+                    if blk_i >= x.prose_end { items[ci].f[28] = 1.0f32 }
+                }
+            }
+        }
+    }
+}
+
+fn replace_str_all(s: str, needle: str, repl: str) -> str {
+    let parts = s.split(needle)
+    std.text.join(parts, repl)
+}
+
+fn split_date_segments(s: str) -> Vec<str> {
+    let b = std.bytes.of_str(s)
+    let bv = b.view_of()
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bv.len() {
+        let (c, st) = decode_utf8_at(bv, i)
+        if st == 0u64 { break }
+        if c == 124u32 || c == 59u32 || c == 10u32 || c == 0x2022u32 || c == 0x2014u32 {
+            let seg = std.bytes.Bytes.with_capacity(i - start)
+            seg.push_bytes(bv[start..i])
+            out.push(seg.into_str_lossy())
+            start = i + st
+        }
+        i = i + st
+    }
+    let last = std.bytes.Bytes.with_capacity(bv.len() - start)
+    last.push_bytes(bv[start..bv.len()])
+    out.push(last.into_str_lossy())
+    out
+}
+
+fn take_chars_lower(s: str, max_n: u64) -> str {
+    let b = std.bytes.of_str(s)
+    let bv = b.view_of()
+    let end: u64 = 0u64
+    let cnt: u64 = 0u64
+    while end < bv.len() && cnt < max_n {
+        let (_, st) = decode_utf8_at(bv, end)
+        if st == 0u64 { break }
+        end = end + st
+        cnt = cnt + 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    out.push_bytes(bv[0u64..end])
+    let sub = out.into_str_lossy()
+    to_lower_unicode(sub)
+}
+
+fn collect_date_visible(
+    x: FeatureInput,
+    mut items: Vec<DateCandidate>,
+    mut index: std.Map<str, u64>,
+) {
+    let n_minus_1: u64 = if x.blocks.len() > 0u64 { x.blocks.len() - 1u64 } else { 0u64 }
+    let start = std.f32.round(x.page[21] * n_minus_1.to_f32()).to_u64()
+    for i in 0u64..x.blocks.len() {
+        let b = x.blocks[i]
+        let row = x.rows[i].view_of()
+        if !has_ascii_digit(b.text) { continue }
+        let lead = i < 15u64
+            || (x.has_heading && abs_diff_u64(x.heading, i) <= 8u64)
+            || (x.page[4] > 0.0f32 && abs_diff_u64(start, i) <= 3u64)
+        let ulen = utf16_len(b.text)
+        if ulen > 600u64 && !lead { continue }
+        let text = take_chars_lower(b.text, if ulen > 800u64 { 260u64 } else { 800u64 })
+        if b.tag == "pre" {
+            let ls = text.split("\n")
+            let has_from = false
+            let has_dt = false
+            for li in 0u64..ls.len() {
+                if ls[li].starts_with("from:") { has_from = true }
+                if ls[li].starts_with("date:") { has_dt = true }
+            }
+            if has_from && has_dt { continue }
+        }
+        let ctx = b.context
+        let is_time = b.tag == "time" || has_ext_flag(ctx, "time")
+        let sep_t = replace_str_all(replace_str_all(text, "updated", "|updated"), "modified", "|modified")
+        let segs = split_date_segments(sep_t)
+        for si in 0u64..segs.len() {
+            let s = segs[si]
+            if !is_time && is_all_ascii_digits(s.trim()) { continue }
+            let .Some(iso) = normalize_date(s) else { continue }
+            let ci = ensure_date_cand(mut items, mut index, iso)
+            if row[33] + row[34] == 0.0f32 { items[ci].shown = true }
+            let seen_blk = for bi in 0u64..items[ci].blocks.len() {
+                if items[ci].blocks[bi] == i { break true }
+            } else {
+                false
+            }
+            if !seen_blk {
+                items[ci].f[0] = items[ci].f[0] + 1.0f32
+                items[ci].blocks.push(i)
+            }
+            if is_time { items[ci].f[1] = 1.0f32 }
+            let pairs_j: Vec<u64> = [12u64, 13u64, 14u64, 15u64, 16u64, 17u64, 18u64, 19u64, 20u64, 21u64, 22u64, 25u64]
+            let pairs_k: Vec<u64> = [24u64, 25u64, 26u64, 27u64, 28u64, 28u64, 29u64, 36u64, 58u64, 31u64, 50u64, 49u64]
+            for pk in 0u64..pairs_j.len() {
+                let j = pairs_j[pk]
+                let k = pairs_k[pk]
+                if row[k] > items[ci].f[j] { items[ci].f[j] = row[k] }
+            }
+            if x.has_heading {
+                let hd = abs_diff_u64(i, x.heading).to_f32() / 50.0f32
+                if hd < items[ci].f[24] { items[ci].f[24] = hd }
+                if i > x.heading { items[ci].f[26] = 1.0f32 }
+                if i > x.heading && i <= x.heading + 8u64 { items[ci].near = true }
+            }
+            if row[46] < items[ci].f[29] { items[ci].f[29] = row[46] }
+            if has_chrome_flag(ctx, "sidebar") { items[ci].f[17] = 1.0f32 }
+            if row[1] == 1.0f32 || row[2] == 1.0f32 || row[3] == 1.0f32 || row[4] == 1.0f32 { items[ci].f[22] = 1.0f32 }
+            if has_ext_flag(ctx, "author") || has_ext_flag(ctx, "byline") { items[ci].f[23] = 1.0f32 }
+            if x.page[4] > 0.0f32 && i <= start { items[ci].f[27] = 1.0f32 }
+            if x.has_prose && i >= x.prose_end { items[ci].f[28] = 1.0f32 }
+            if has_ext_flag(ctx, "publish") || s.contains("publish") || s.contains("posted")
+                || s.contains("publié") || s.contains("publicado") || s.contains("veröffentlicht")
+                || s.contains("pubblicato") || s.contains("公開")
+            { items[ci].f[30] = 1.0f32 }
+            if s.contains("updated") || s.contains("modified") || s.contains("revised")
+                || s.contains("mis à jour") || s.contains("actualizado") || s.contains("aktualisiert")
+                || s.contains("更新")
+            { items[ci].f[31] = 1.0f32 }
+            if s.contains("copyright") || s.contains("©") || s.contains("rights reserved") { items[ci].f[32] = 1.0f32 }
+            if s.contains("min read") || s.contains("minute read") || s.contains("reading time") { items[ci].f[33] = 1.0f32 }
+            let sws = split_ws_unicode(s)
+            for wi in 0u64..sws.len() {
+                if sws[wi] == "by" || sws[wi] == "par" || sws[wi] == "author" {
+                    items[ci].f[34] = 1.0f32
+                    break
+                }
+            }
+            if s.contains("(ap)") || s.contains("reuters") { items[ci].f[35] = 1.0f32 }
+            if is_all_ascii_digits(s.trim()) { items[ci].f[37] = 1.0f32 }
+            if s.contains("editor's note") || s.contains("originally published")
+                || s.contains("first published") || s.contains("correction:")
+            { items[ci].f[39] = 1.0f32 }
+            items[ci].f[46] = 1.0f32
+        }
+    }
+}
+
+fn date_priority(c: DateCandidate) -> f32 {
+    let f = c.f.view_of()
+    let has_strong = f[1] > 0.0f32 || f[2] > 0.0f32 || f[3] > 0.0f32 || f[4] > 0.0f32
+        || f[6] > 0.0f32 || f[7] > 0.0f32 || f[11] > 0.0f32
+    let tier: f32 = if has_strong { 2.0f32 } else { d_flag(f[46] > 0.0f32 && f[15] + f[19] == 0.0f32) }
+    tier * 3.0f32 + 1.0f32 / (1.0f32 + f[24] * 50.0f32) - f[29]
+}
+
+pub fn rank_date(doc: Document, x: FeatureInput, w: WeightsBundle) -> DatePrediction fails { ExtractError } {
+    let items: Vec<DateCandidate> = []
+    let index: std.Map<str, u64> = std.Map.new()
+    collect_date_attrs(doc, x, mut items, mut index)
+    collect_date_visible(x, mut items, mut index)
+
+    let m = x.meta
+    let published: Option<str> = if m.published { m.date.clone() } else { .None }
+    if published is .Some(ps) {
+        let ci = ensure_date_cand(mut items, mut index, ps)
+        items[ci].f[6] = 1.0f32
+    }
+    for ai in 0u64..m.articles.len() {
+        let a = m.articles[ai]
+        let matches = m.articles.len() == 1u64
+            || (!a.url.is_empty() && a.url == m.canonical)
+            || (!a.headline.is_empty() && (a.headline == m.title || a.headline == m.og
+                || (x.has_heading && a.headline == x.blocks[x.heading].text)))
+        let p = normalize_date(a.published)
+        let other = normalize_date(a.other_date)
+        if matches && (published is .None) && a.article && !a.headline.is_empty() {
+            published = p.clone()
+        }
+        let same_po = match (p, other) {
+            (.Some(pv), .Some(ov)) => pv == ov,
+            (.None, .None) => true,
+            _ => false,
+        }
+        if p is .Some(ps) {
+            let ci = ensure_date_cand(mut items, mut index, ps)
+            let k: u64 = if a.head { 7u64 } else { 8u64 }
+            items[ci].f[k] = 1.0f32
+            if same_po { items[ci].f[10] = 1.0f32 }
+            if matches { items[ci].f[47] = 1.0f32 }
+        }
+        if other is .Some(os) {
+            let ci = ensure_date_cand(mut items, mut index, os)
+            items[ci].f[9] = 1.0f32
+            if same_po { items[ci].f[10] = 1.0f32 }
+            if matches { items[ci].f[47] = 1.0f32 }
+        }
+    }
+    if m.date is .Some(ds) {
+        if !index.contains_str(ds) {
+            let ci = ensure_date_cand(mut items, mut index, ds)
+            items[ci].f[9] = 1.0f32
+        }
+    }
+    let cb = std.bytes.of_str(m.canonical)
+    let cv = cb.view_of()
+    for i in 0u64..cv.len() {
+        if cv[i] != 47u8 { continue }
+        let s = i + 1u64
+        if s + 10u64 <= cv.len() {
+            let sub = std.bytes.Bytes.with_capacity(10u64)
+            sub.push_bytes(cv[s..(s + 10u64)])
+            let st = sub.into_str_lossy()
+            if st.starts_with("20") || st.starts_with("199") {
+                if normalize_date(st) is .Some(iso) {
+                    let ci = ensure_date_cand(mut items, mut index, iso)
+                    items[ci].f[11] = 1.0f32
+                    break
+                }
+            }
+        }
+    }
+    if items.is_empty() {
+        return DatePrediction { iso: .None, blocks: [] }
+    }
+    // BTreeMap parity: sort by ISO date string.
+    items.sort_by(|a, b| {
+        if a.iso < b.iso { std.Ordering.Less }
+        else if a.iso > b.iso { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let heads: Vec<i32> = []
+    for i in 0u64..items.len() {
+        let f = items[i].f.view_of()
+        if f[6] + f[7] * f[47] > 0.0f32 {
+            heads.push(iso_day(items[i].iso))
+        }
+    }
+    if items.len() > 64u64 {
+        items.sort_by(|a, b| cmp_f32_total(date_priority(b), date_priority(a)))
+        let trunc: Vec<DateCandidate> = Vec.with_capacity(64u64)
+        for i in 0u64..64u64 { trunc.push(items[i].clone()) }
+        items = move trunc
+        items.sort_by(|a, b| {
+            if a.iso < b.iso { std.Ordering.Less }
+            else if a.iso > b.iso { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        })
+    }
+    let n = items.len()
+    let any_shown = for i in 0u64..n {
+        if items[i].shown { break true }
+    } else {
+        false
+    }
+    for i in 0u64..n {
+        let d = iso_day(items[i].iso)
+        let exact_h = false
+        let near_h = false
+        for hi in 0u64..heads.len() {
+            if heads[hi] == d { exact_h = true }
+            if abs_diff_i32(heads[hi], d) <= 1i32 { near_h = true }
+        }
+        items[i].f[0] = std.f64.log1p(items[i].f[0].to_f64()).to_f32()
+        items[i].f[40] = d_flag(exact_h)
+        items[i].f[41] = d_flag(near_h)
+        items[i].f[42] = d_flag(any_shown)
+        items[i].f[43] = std.f64.log1p(n.to_f64()).to_f32()
+        items[i].f[44] = d_flag(i == 0u64)
+        items[i].f[45] = d_flag(i + 1u64 == n)
+        items[i].f[48] = d_flag(!items[i].shown) * items[i].f[46]
+        items[i].f[49] = x.page[11]
+        items[i].f[50] = x.page[2]
+        items[i].f[51] = x.page[4]
+    }
+    items.sort_by(|a, b| {
+        let c0 = cmp_f32_total(b.f[46], a.f[46])
+        if c0 != std.Ordering.Equal { return c0 }
+        cmp_f32_total(a.f[29], b.f[29])
+    })
+    let rows: Vec<Vec<f32>> = Vec.with_capacity(n)
+    for i in 0u64..n { rows.push(items[i].f.clone()) }
+    let scores = score_relative(w, Head.Date, rows.view_of(), 52u64)?
+    let best: u64 = 0u64
+    for i in 1u64..n {
+        if scores[i] > scores[best] { best = i }
+    }
+    let best_score = scores[best]
+    if items[best].f[5] + items[best].f[9] > 0.0f32 && items[best].f[6] + items[best].f[7] == 0.0f32 {
+        for i in 0u64..n {
+            if items[i].f[6] > 0.0f32 && items[i].f[7] + items[i].f[8] > 0.0f32 && items[i].iso < items[best].iso {
+                best = i
+                break
+            }
+        }
+    }
+    let missing = (1.0f32 - best_score) >= w.limits.date_missing
+    let pub_pos: Option<u64> = .None
+    if published is .Some(ps) {
+        for i in 0u64..n {
+            if items[i].iso == ps { pub_pos = .Some(i); break }
+        }
+    }
+    if pub_pos is .Some(p) {
+        let pf = items[p].f.view_of()
+        let pd = iso_day(items[p].iso)
+        if missing || items[best].f[9] > 0.0f32 || abs_diff_i32(iso_day(items[best].iso), pd) <= 1i32
+            || (pf[6] > 0.0f32 && pf[7] + pf[8] > 0.0f32)
+        {
+            best = p
+        }
+        if pf[0] == 0.0f32 {
+            for i in 0u64..n {
+                if items[i].near && items[i].f[9] > 0.0f32 && items[i].f[30] + items[i].f[15] == 0.0f32
+                    && (iso_day(items[i].iso) - pd) > 90i32
+                {
+                    best = i
+                    break
+                }
+            }
+        }
+    } else if missing {
+        return DatePrediction { iso: .None, blocks: [] }
+    }
+    DatePrediction { iso: .Some(items[best].iso.clone()), blocks: items[best].blocks.clone() }
+}

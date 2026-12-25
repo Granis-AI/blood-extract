@@ -1,0 +1,328 @@
+namespace core;
+
+// Tiny candidate-relative feature normalization and two-pass author inference.
+// Exact port of WebSift rankers.rs.
+
+fn r_flag(v: bool) -> f32 { if v { 1.0f32 } else { 0.0f32 } }
+
+pub fn cmp_f32_total(a: f32, b: f32) -> std.Ordering {
+    let an = std.f32.is_nan(a)
+    let bn = std.f32.is_nan(b)
+    if an && bn { return std.Ordering.Equal }
+    if an { return std.Ordering.Greater }
+    if bn { return std.Ordering.Less }
+    if a < b { return std.Ordering.Less }
+    if a > b { return std.Ordering.Greater }
+    std.Ordering.Equal
+}
+
+// JS accumulates the mean in Float64 and writes differences to Float32Array.
+pub fn score_relative(w: WeightsBundle, head: Head, rows: [Vec<f32>], width: u64) -> Vec<f32> fails { ExtractError } {
+    let n = rows.len()
+    let sums: Vec<f64> = Vec.with_capacity(width)
+    let maxima: Vec<f32> = Vec.with_capacity(width)
+    for _ in 0u64..width {
+        sums.push(0.0)
+        maxima.push(std.f32.NEG_INFINITY)
+    }
+    for ri in 0u64..n {
+        for j in 0u64..width {
+            let v = rows[ri][j]
+            sums[j] = sums[j] + v.to_f64()
+            if v > maxima[j] { maxima[j] = v }
+        }
+    }
+    let feat = make_zero_f32(3u64 * width + 2u64)
+    feat[3u64 * width] = n.to_f32()
+    feat[3u64 * width + 1u64] = r_flag(n == 1u64)
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let nf = n.to_f64()
+    for ri in 0u64..n {
+        for j in 0u64..width {
+            let v = rows[ri][j]
+            feat[j] = v
+            feat[width + j] = (v.to_f64() - sums[j] / nf).to_f32()
+            feat[2u64 * width + j] = v - maxima[j]
+        }
+        out.push(score_forest(w.forest(head), feat.view_of())?)
+    }
+    out
+}
+
+fn attach_author_features(
+    mut items: Vec<AuthorCandidate>,
+    x: FeatureInput,
+    base: [f32],
+    threshold: f32,
+    title: str,
+    date_ids: [u64],
+) {
+    let has_first = false
+    let first: u64 = 0u64
+    let last: u64 = 0u64
+    for i in 0u64..base.len() {
+        if base[i] >= threshold {
+            if !has_first { first = i; has_first = true }
+            last = i
+        }
+    }
+    if !has_first && !base.is_empty() {
+        let best: u64 = 0u64
+        for i in 1u64..base.len() {
+            if base[i] > base[best] { best = i }
+        }
+        first = best
+        last = best
+        has_first = true
+    }
+    let title_key = " ${author_key(title)} "
+    for ii in 0u64..items.len() {
+        items[ii].row[73] = 1.0f32
+        items[ii].row[74] = 1.0f32
+        items[ii].row[75] = 1.0f32
+        items[ii].row[78] = 1.0f32
+        let nm = author_key(items[ii].name)
+        items[ii].row[77] = r_flag(utf16_len(nm) >= 4u64 && title_key.contains(" ${nm} "))
+        if items[ii].blocks.is_empty() { continue }
+        items[ii].row[71] = 1.0f32
+        for bi in 0u64..items[ii].blocks.len() {
+            let idx = items[ii].blocks[bi]
+            if base[idx] > items[ii].row[70] { items[ii].row[70] = base[idx] }
+            if base[idx] < items[ii].row[71] { items[ii].row[71] = base[idx] }
+            if x.has_heading {
+                let hd = abs_diff_u64(idx, x.heading).to_f32() / 40.0f32
+                if hd < items[ii].row[73] { items[ii].row[73] = hd }
+                if x.heading < idx && has_first && idx < first {
+                    items[ii].row[76] = 1.0f32
+                }
+            }
+            for di in 0u64..date_ids.len() {
+                let dd = abs_diff_u64(idx, date_ids[di]).to_f32() / 30.0f32
+                if dd < items[ii].row[78] { items[ii].row[78] = dd }
+            }
+        }
+        items[ii].row[79] = r_flag(items[ii].row[78] == 0.0f32)
+        items[ii].row[72] = r_flag(items[ii].row[71] >= threshold)
+        if has_first {
+            // Find closest block to first and last.
+            for tk in 0u64..2u64 {
+                let target = if tk == 0u64 { first } else { last }
+                let col: u64 = if tk == 0u64 { 74u64 } else { 75u64 }
+                let best_i = items[ii].blocks[0]
+                let best_d = abs_diff_u64(best_i, target)
+                for bi in 1u64..items[ii].blocks.len() {
+                    let cand_i = items[ii].blocks[bi]
+                    let cd = abs_diff_u64(cand_i, target)
+                    if cd < best_d {
+                        best_d = cd
+                        best_i = cand_i
+                    }
+                }
+                let raw_v = (best_i.to_f32() - target.to_f32()) / 20.0f32
+                items[ii].row[col] = if raw_v < -1.0f32 { -1.0f32 } else if raw_v > 1.0f32 { 1.0f32 } else { raw_v }
+            }
+        }
+    }
+}
+
+fn sorted_contains_u64(xs: [u64], target: u64) -> bool {
+    let lo: u64 = 0u64
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] == target { return true }
+        if xs[mid] < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+fn sorted_any_within_2(xs: [u64], k: u64) -> bool {
+    let lo_bound: u64 = if k >= 2u64 { k - 2u64 } else { 0u64 }
+    let hi_bound = k + 2u64
+    let lo: u64 = 0u64
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] < lo_bound { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo < xs.len() && xs[lo] <= hi_bound
+}
+
+fn predict_authors(w: WeightsBundle, items: [AuthorCandidate]) -> (f32, Vec<f32>) fails { ExtractError } {
+    let n = items.len()
+    let rows: Vec<Vec<f32>> = Vec.with_capacity(n)
+    for i in 0u64..n { rows.push(items[i].row.clone()) }
+    let p = score_relative(w, Head.Author, rows.view_of(), 80u64)?
+    let z = make_zero_f32(166u64)
+    let human: f32 = 0.0f32
+    let top: u64 = 0u64
+    let second: f32 = 0.0f32
+    for i in 0u64..n {
+        let v = p[i]
+        if v > p[top] {
+            second = p[top]
+            top = i
+        } else if i != top && v > second {
+            second = v
+        }
+        if rows[i][0] > 0.5f32 && rows[i][52] < 0.5f32 && v > human {
+            human = v
+        }
+        for j in 0u64..80u64 {
+            let fv = rows[i][j]
+            if i == 0u64 || fv > z[80u64 + j] { z[80u64 + j] = fv }
+        }
+        z[164] = z[164] + r_flag(v >= 0.5f32)
+        z[165] = (z[165].to_f64() + v.to_f64() / n.to_f64()).to_f32()
+    }
+    if n > 0u64 {
+        for j in 0u64..80u64 { z[j] = rows[top][j] }
+        z[160] = p[top]
+        z[161] = second
+        z[162] = p[top] - second
+        z[163] = n.to_f32()
+    }
+    let present = score_forest(w.forest(Head.Presence), z.view_of())?
+    let scores: Vec<f32> = Vec.with_capacity(n)
+    let rank_den: f32 = (if n > 1u64 { n - 1u64 } else { 1u64 }).to_f32()
+    for i in 0u64..n {
+        let row = make_zero_f32(90u64)
+        for j in 0u64..80u64 { row[j] = items[i].row[j] }
+        let same: f32 = 0.0f32
+        let near: f32 = 0.0f32
+        let rnk: f32 = 0.0f32
+        let ablks = items[i].blocks.view_of()
+        for j in 0u64..n {
+            if i == j { continue }
+            if p[j] > p[i] { rnk = rnk + 1.0f32 }
+            let bblks = items[j].blocks.view_of()
+            for bi in 0u64..ablks.len() {
+                let k = ablks[bi]
+                if sorted_any_within_2(bblks, k) && p[j] > near { near = p[j] }
+                if sorted_contains_u64(bblks, k) {
+                    if p[j] > same { same = p[j] }
+                    break
+                }
+            }
+        }
+        let v = p[i]
+        row[80] = v
+        row[81] = p[top]
+        row[82] = v - p[top]
+        row[83] = r_flag(v >= p[top] - 1e-6f32)
+        row[84] = v - second
+        row[85] = human
+        row[86] = z[164]
+        row[87] = same
+        row[88] = near
+        row[89] = rnk / rank_den
+        let link = score_forest(w.forest(Head.Author2), row.view_of())?
+        scores.push((0.55 * link.to_f64() + 0.45 * v.to_f64()).to_f32())
+    }
+    (present, move scores)
+}
+
+pub fn rank_authors(
+    doc: Document,
+    x: FeatureInput,
+    w: WeightsBundle,
+    base: [f32],
+    title_opt: Option<str>,
+    date_pred: DatePrediction,
+    html: str,
+) -> Vec<str> fails { ExtractError } {
+    let title = match title_opt { .Some(s) => s, .None => "" }
+    let items = collect_candidates(doc, x, title)
+    attach_author_features(mut items, x, base, w.limits.body_block, title, date_pred.blocks.view_of())
+    let (present, scores) = predict_authors(w, items.view_of())?
+    let cutoff: f32 = if present < 0.2f32 { 0.7f32 } else { w.limits.author }
+    let lead = if x.has_heading && x.heading + 1u64 < x.blocks.len() {
+        x.blocks[x.heading + 1u64].text.clone()
+    } else { "" }
+    let credit = match lead.split(",") {
+        parts => if parts.is_empty() { "" } else { to_lower_unicode(parts[0]) }
+    }
+    let people: Vec<str> = []
+    for ai in 0u64..x.meta.articles.len() {
+        let a = x.meta.articles[ai]
+        if a.article && a.headline == title {
+            for ci in 0u64..a.credits.len() {
+                if a.credits[ci].person { people.push(a.credits[ci].name.clone()) }
+            }
+        }
+    }
+    let result: Vec<str> = []
+    for i in 0u64..items.len() {
+        let name = items[i].name
+        let low_n = to_lower_unicode(name)
+        let named = false
+        if credit.starts_with("by ") {
+            let tail = strip_prefix_str(credit, "by ")
+            if tail.contains(" and ") {
+                let parts = tail.split(" and ")
+                for pi in 0u64..parts.len() {
+                    if parts[pi] == low_n { named = true; break }
+                }
+            }
+        }
+        let in_people = false
+        if people.len() > 1u64 {
+            for pi in 0u64..people.len() {
+                if people[pi] == name { in_people = true; break }
+            }
+        }
+        if scores[i] >= cutoff || (items[i].row[0] > 0.0f32 && (named || in_people)) {
+            result.push(name.clone())
+        }
+    }
+    if result.is_empty() && (date_pred.iso is .Some(_)) && !lead.is_empty() {
+        let pfx = to_lower_unicode(lead)
+        let prefixes: Vec<str> = ["by ", "posted by ", "投稿 ", "작성 ", "作者 "]
+        let matched_p: Option<str> = .None
+        for pi in 0u64..prefixes.len() {
+            if pfx.starts_with(prefixes[pi]) { matched_p = .Some(prefixes[pi].clone()); break }
+        }
+        if matched_p is .Some(mp) {
+            let tail = if lead.len() >= mp.len() {
+                let lb = std.bytes.of_str(lead)
+                let tb = std.bytes.Bytes.with_capacity(lb.len() - mp.len())
+                tb.push_bytes(lb.view_of()[mp.len()..lb.len()])
+                tb.into_str_lossy()
+            } else { "" }
+            let on_parts = tail.split(" on ")
+            let s = if on_parts.is_empty() { "" } else { on_parts[0].clone() }
+            let sc = count_scalars(s)
+            if sc >= 2u64 && sc <= 32u64 {
+                let ok_chars = true
+                let sb = std.bytes.of_str(s)
+                let sv = sb.view_of()
+                let sp: u64 = 0u64
+                while sp < sv.len() {
+                    let (ch, st) = decode_utf8_at(sv, sp)
+                    if st == 0u64 { break }
+                    if !is_unicode_alnum(ch) && ch != 95u32 && ch != 45u32 { ok_chars = false; break }
+                    sp = sp + st
+                }
+                if ok_chars { result.push(move s) }
+            }
+        } else {
+            let lc = count_scalars(lead)
+            if lc >= 3u64 && lc <= 32u64 {
+                let all_a = true
+                let lb = std.bytes.of_str(lead)
+                let lv = lb.view_of()
+                let lp: u64 = 0u64
+                while lp < lv.len() {
+                    let (ch, st) = decode_utf8_at(lv, lp)
+                    if st == 0u64 { break }
+                    if !is_unicode_alpha(ch) { all_a = false; break }
+                    lp = lp + st
+                }
+                if all_a && html.contains("\"pagePostAuthor\":\"${lead}\"") {
+                    result.push(move lead)
+                }
+            }
+        }
+    }
+    result
+}

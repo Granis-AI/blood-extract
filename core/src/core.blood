@@ -6,6 +6,42 @@ pub enum ExtractError {
     InvalidInput,
 }
 
+@derive(Copy, Eq)
+pub enum ExtractMode {
+    Article,
+    MainContent,
+}
+
+@derive(Copy, Eq)
+pub enum OutputFormat {
+    Text,
+    Markdown,
+}
+
+@derive(Copy)
+pub struct ExtractOptions {
+    mode: ExtractMode,
+    format: OutputFormat,
+    frontmatter: bool,
+}
+
+@derive(std.Json)
+pub struct FullExtractResult {
+    title: Option<str>,
+    author: Option<str>,
+    authors: Vec<str>,
+    date: Option<str>,
+    body: Option<str>,
+    indices: Vec<u64>,
+    is_article: bool,
+    is_article_confidence: f64,
+    body_confidence: f64,
+}
+
+pub fn default_options() -> ExtractOptions {
+    ExtractOptions { mode: .Article, format: .Text, frontmatter: false }
+}
+
 pub fn version() -> str {
     "0.1.0"
 }

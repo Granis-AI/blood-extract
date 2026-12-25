@@ -1,0 +1,60 @@
+namespace core;
+
+test "html multilingual entities and flags" {
+    let b = extract_blocks(parse_html("<article class='postBody'><p>café &amp; <a href='/a'>世界</a><p hidden>次"))
+    assert b.len() == 2u64
+    assert b[0].text == "café & 世界"
+    assert b[0].md_inline == "café & [世界](/a)"
+    assert b[0].link_word_count == 1u64
+    assert b[1].context.is_hidden
+    assert has_ext_flag(b[1].context, "post-content")
+    assert decode_entities("&#x1f600;&#128;&eacute;") == "😀€é"
+}
+
+test "html table formatting" {
+    let b = extract_blocks(parse_html("<table><tr><th>Key<th>Value<tr><td>α<td>2</table>"))
+    assert b[0].rows[1][0] == "α"
+    assert b[0].rows[1][1] == "2"
+    assert b[0].text == "- α\n  - Value: 2"
+}
+
+test "html cjk inline spacing and recovery" {
+    let b = extract_blocks(parse_html("<p>河流与森林</p><p>河流<strong>与</strong>森林</p><p>阅读 <a href='/'>河流与森林</a> 报告</p>"))
+    assert b[0].text == "河流与森林"
+    assert b[1].text == "河流与森林"
+    assert b[2].text == "阅读 河流与森林 报告"
+
+    let unclosed = extract_blocks(parse_html("<head><title>River</title><center><p>At station 2 the water stayed calm.</p></center>"))
+    assert unclosed.len() == 1u64
+    assert unclosed[0].text.contains("At station 2")
+
+    let stray = extract_blocks(parse_html("<body><p>First.</p></body></html><p>Second.</p>"))
+    assert stray.len() == 2u64
+    assert stray[1].text == "Second."
+
+    let sentence = "研究团队在不同季节收集了河流的水样，并且记录了降雨前后的变化。"
+    let paras = ""
+    for i in 0u64..6u64 {
+        paras.push("<p>第${i + 1u64}段，${sentence}${sentence}</p>")
+    }
+    let doc = parse_html("<div style=\"visibility:hidden\">${paras}<div hidden>Private</div><div style=\"display:none\">Closed</div><div aria-hidden=\"true\">Hidden</div></div>")
+    let divs: Vec<u64> = []
+    for k in 0u64..doc.nodes.len() {
+        if doc.nodes[k].tag == "div" { divs.push(k) }
+    }
+    assert !doc.nodes[divs[0]].ctx.is_hidden
+    for k in 1u64..divs.len() {
+        assert doc.nodes[divs[k]].ctx.is_hidden
+    }
+}
+
+test "metadata graph resolution and subtypes" {
+    let html = r##"<html><head><title>春季水文调查的初步结果_新华网</title><meta name="firstpublishedtime" content="2025-04-01"><script type="application/ld+json">{"@graph":[{"@type":"Person","@id":"#a","name":"T. Park"},{"@type":"AdvertiserContentArticle","headline":"Field report","author":{"@id":"#a"},"datePublished":"2026-02-03"}]}</script></head><body><p>Body</p></body></html>"##
+    let m = extract_metadata(parse_html(html))
+    assert m.title == "春季水文调查的初步结果"
+    assert m.author == "T. Park"
+    assert m.date == .Some("2025-04-01")
+    assert m.articles.len() == 1u64
+    assert m.articles[0].article
+    assert m.articles[0].author == "T. Park"
+}

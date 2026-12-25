@@ -1,0 +1,72 @@
+namespace core;
+
+test "dates multilingual" {
+    let cases: Vec<str> = [
+        "Thu, February 29th, 2024",
+        "29. Februar 2024",
+        "29 février 2024",
+        "29 de febrero de 2024",
+        "29 de fevereiro de 2024",
+        "2024, febbraio 29",
+        "29 februari 2024",
+        "発行2024年2月29日",
+        "2024년 2월 29일",
+        "2024-02-29T23:59:59.999-07:00",
+        "29.2.2024",
+        "2024.02.29",
+        "2024/2/29",
+        "le 29-02-24",
+        "2/29/24",
+        "29/2/24",
+        "1709164800",
+        "1709164800123",
+    ]
+    for i in 0u64..cases.len() {
+        assert normalize_date(cases[i]) == .Some("2024-02-29")
+    }
+}
+
+test "dates boundaries" {
+    let bad: Vec<str> = [
+        "1989-12-31",
+        "2036-01-01",
+        "2023-2-29",
+        "31.4.2022",
+        "12/1/89",
+        "v2020-01-02",
+        "/2020/1/2/",
+        "2020.1.2.3",
+        "$$1/2/20",
+        "epoch 1709164800",
+    ]
+    for i in 0u64..bad.len() {
+        assert normalize_date(bad[i]) == .None
+    }
+}
+
+test "dates context priority slavic effective and month year" {
+    assert normalize_date("03/04/90") == .Some("1990-03-04")
+    assert normalize_date("vom 03/04/35") == .Some("2035-04-03")
+    assert normalize_date("le 03/04/24; updated 2025-01-01") == .Some("2024-04-03")
+    assert normalize_date("March 3, 2024-05-06") == .Some("2024-05-06")
+    assert normalize_date("17 березня 2025") == .Some("2025-03-17")
+    assert normalize_date("17 марта 2025") == .Some("2025-03-17")
+    assert normalize_date("2025-03-17-14:30:00") == .Some("2025-03-17")
+    assert normalize_date("January 2012") == .Some("2012-01-01")
+    assert normalize_date("发布日期：2025年7月11日（自2026年2月1日起施行）") == .Some("2025-07-11")
+    assert normalize_date("施行日期：2026年2月1日 发布日期：2025年7月11日") == .Some("2025-07-11")
+    assert normalize_date("本规定自2026年2月1日起施行。") == .None
+}
+
+test "json relaxed parser handles escapes surrogates and trailing commas" {
+    let .Some(v) = parse_json_relaxed("{\"a\": \"hi\\n\\uD83D\\uDE00\", \"b\": [1, 2,],}") else {
+        assert false
+        return
+    }
+    assert v.get_text("a") == "hi\n😀"
+    let .Some(b) = v.get("b") else {
+        assert false
+        return
+    }
+    assert b.arr_len() == 2u64
+}

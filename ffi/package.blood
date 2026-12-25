@@ -6,6 +6,12 @@ Package {
         Dep { name: "core", source: .Path { path: "../core" } }
     ]
     ffi: Ffi {
-        symbols: ["be_version_len", "be_trim_page", "be_score_head"]
+        symbols: [
+            "be_version_len",
+            "be_trim_page",
+            "be_score_head",
+            "be_extract_json",
+            "be_extract_stock_json",
+        ]
     }
 }

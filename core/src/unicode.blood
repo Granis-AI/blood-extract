@@ -1,0 +1,296 @@
+namespace core;
+
+// Zero-trap Unicode helpers for HTML parsing, date normalization, CJK handling,
+// and ECMAScript whitespace rules. Uses pure scalar checks over UTF-8 bytes.
+
+pub fn is_valid_scalar(c: u32) -> bool {
+    c < 0x110000u32 && (c < 0xD800u32 || c > 0xDFFFu32)
+}
+
+pub fn push_utf8_scalar(mut out: std.bytes.Bytes, c: u32) {
+    if !is_valid_scalar(c) {
+        return
+    }
+    if c < 0x80u32 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800u32 {
+        out.push_byte((0xC0u32 | (c >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+    } else if c < 0x10000u32 {
+        out.push_byte((0xE0u32 | (c >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((c >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (c >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((c >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((c >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+    }
+}
+
+pub fn decode_utf8_at(bytes: [u8], pos: u64) -> (u32, u64) {
+    if pos >= bytes.len() {
+        return (0u32, 0u64)
+    }
+    let b0 = bytes[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 && pos + 1u64 < bytes.len() {
+        let c = ((b0 & 0x1Fu8).to_u32() << 6u32) | (bytes[pos + 1u64] & 0x3Fu8).to_u32()
+        return (c, 2u64)
+    }
+    if (b0 & 0xF0u8) == 0xE0u8 && pos + 2u64 < bytes.len() {
+        let c = ((b0 & 0x0Fu8).to_u32() << 12u32)
+            | ((bytes[pos + 1u64] & 0x3Fu8).to_u32() << 6u32)
+            | (bytes[pos + 2u64] & 0x3Fu8).to_u32()
+        return (c, 3u64)
+    }
+    if (b0 & 0xF8u8) == 0xF0u8 && pos + 3u64 < bytes.len() {
+        let c = ((b0 & 0x07u8).to_u32() << 18u32)
+            | ((bytes[pos + 1u64] & 0x3Fu8).to_u32() << 12u32)
+            | ((bytes[pos + 2u64] & 0x3Fu8).to_u32() << 6u32)
+            | (bytes[pos + 3u64] & 0x3Fu8).to_u32()
+        return (c, 4u64)
+    }
+    (0xFFFDu32, 1u64)
+}
+
+pub fn lower_scalar(c: u32) -> u32 {
+    if c >= 65u32 && c <= 90u32 { return c + 32u32 }
+    // Latin-1 uppercase (except multiplication sign 0xD7)
+    if c >= 0xC0u32 && c <= 0xDEu32 && c != 0xD7u32 { return c + 32u32 }
+    // Latin Extended-A alternating pairs
+    if c >= 0x100u32 && c <= 0x12Eu32 && (c & 1u32) == 0u32 { return c + 1u32 }
+    if c >= 0x132u32 && c <= 0x136u32 && (c & 1u32) == 0u32 { return c + 1u32 }
+    if c >= 0x139u32 && c <= 0x147u32 && (c & 1u32) == 1u32 { return c + 1u32 }
+    if c >= 0x14Au32 && c <= 0x176u32 && (c & 1u32) == 0u32 { return c + 1u32 }
+    if c == 0x178u32 { return 0xFFu32 }
+    if c >= 0x179u32 && c <= 0x17Du32 && (c & 1u32) == 1u32 { return c + 1u32 }
+    // Cyrillic uppercase
+    if c >= 0x410u32 && c <= 0x42Fu32 { return c + 32u32 }
+    if c >= 0x401u32 && c <= 0x40Fu32 { return c + 80u32 }
+    if c == 0x490u32 { return 0x491u32 }
+    // Greek uppercase
+    if c >= 0x391u32 && c <= 0x3A1u32 { return c + 32u32 }
+    if c >= 0x3A3u32 && c <= 0x3ABu32 { return c + 32u32 }
+    c
+}
+
+pub fn to_lower_unicode(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let (c, step) = decode_utf8_at(bytes.view_of(), i)
+        if step == 0u64 { break }
+        push_utf8_scalar(mut out, lower_scalar(c))
+        i = i + step
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn is_unicode_space(c: u32) -> bool {
+    c == 32u32 || (c >= 9u32 && c <= 13u32)
+        || c == 0xA0u32 || c == 0x85u32
+        || c == 0x1680u32
+        || (c >= 0x2000u32 && c <= 0x200Au32)
+        || c == 0x2028u32 || c == 0x2029u32
+        || c == 0x202Fu32 || c == 0x205Fu32
+        || c == 0x3000u32
+}
+
+pub fn is_js_space(c: u32) -> bool {
+    c == 0xFEFFu32 || (is_unicode_space(c) && c != 0x85u32)
+}
+
+pub fn is_han(c: u32) -> bool {
+    (c >= 0x3400u32 && c <= 0x4DBFu32)
+        || (c >= 0x4E00u32 && c <= 0x9FFFu32)
+        || (c >= 0xF900u32 && c <= 0xFAFFu32)
+}
+
+pub fn is_cjk(c: u32) -> bool {
+    (c >= 0x2E80u32 && c <= 0x9FFFu32)
+        || (c >= 0xF900u32 && c <= 0xFAFFu32)
+        || (c >= 0xFE30u32 && c <= 0xFE4Fu32)
+        || (c >= 0xFF00u32 && c <= 0xFFEFu32)
+}
+
+pub fn is_cjk_script(c: u32) -> bool {
+    is_han(c)
+        || (c >= 0x3040u32 && c <= 0x309Fu32)
+        || (c >= 0x30A0u32 && c <= 0x30FFu32)
+        || (c >= 0x31F0u32 && c <= 0x31FFu32)
+}
+
+pub fn is_unicode_alpha(c: u32) -> bool {
+    if (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) { return true }
+    if (c >= 0xC0u32 && c <= 0x24Fu32 && c != 0xD7u32 && c != 0xF7u32) { return true }
+    if c >= 0x370u32 && c <= 0x3FFu32 { return true }
+    if c >= 0x400u32 && c <= 0x52Fu32 { return true }
+    if is_cjk_script(c) { return true }
+    if c >= 0xAC00u32 && c <= 0xD7AFu32 { return true }
+    if c >= 0x1E00u32 && c <= 0x1EFFu32 { return true }
+    false
+}
+
+pub fn is_unicode_alnum(c: u32) -> bool {
+    (c >= 48u32 && c <= 57u32) || is_unicode_alpha(c)
+}
+
+pub fn is_unicode_upper(c: u32) -> bool {
+    (c >= 65u32 && c <= 90u32) || lower_scalar(c) != c
+}
+
+pub fn is_unicode_lower(c: u32) -> bool {
+    if c >= 97u32 && c <= 122u32 { return true }
+    if c >= 0xDFu32 && c <= 0xF6u32 { return true }
+    if c >= 0xF8u32 && c <= 0xFFu32 { return true }
+    if c >= 0x101u32 && c <= 0x17Eu32 && (c & 1u32) == 1u32 { return true }
+    if c >= 0x3B1u32 && c <= 0x3CBu32 { return true }
+    if c >= 0x430u32 && c <= 0x44Fu32 { return true }
+    if c >= 0x451u32 && c <= 0x45Fu32 { return true }
+    false
+}
+
+pub fn cmp_utf16(a: str, b: str) -> i32 {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let av = ab.view_of()
+    let bv = bb.view_of()
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    while ia < av.len() && ib < bv.len() {
+        let (ca, sa) = decode_utf8_at(av, ia)
+        let (cb, sb) = decode_utf8_at(bv, ib)
+        if sa == 0u64 || sb == 0u64 { break }
+        // In UTF-16 code-unit order, BMP (<=0xD7FF or >=0xE000) compares:
+        //   0x0000..=0xD7FF < surrogates (0xD800..=0xDFFF, representing >=0x10000) < 0xE000..=0xFFFF.
+        let ua: u32 = if ca >= 0x10000u32 { 0xD800u32 + ((ca - 0x10000u32) >> 10u32) } else { ca }
+        let ub: u32 = if cb >= 0x10000u32 { 0xD800u32 + ((cb - 0x10000u32) >> 10u32) } else { cb }
+        if ua < ub { return -1i32 }
+        if ua > ub { return 1i32 }
+        if ca >= 0x10000u32 || cb >= 0x10000u32 {
+            let la: u32 = 0xDC00u32 + ((ca - 0x10000u32) & 0x3FFu32)
+            let lb: u32 = 0xDC00u32 + ((cb - 0x10000u32) & 0x3FFu32)
+            if la < lb { return -1i32 }
+            if la > lb { return 1i32 }
+        }
+        ia = ia + sa
+        ib = ib + sb
+    }
+    if ia < av.len() { return 1i32 }
+    if ib < bv.len() { return -1i32 }
+    0i32
+}
+
+pub fn trim_js(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let start: u64 = 0u64
+    let len = bytes.len()
+    while start < len {
+        let (c, step) = decode_utf8_at(bytes.view_of(), start)
+        if step == 0u64 || !is_js_space(c) { break }
+        start = start + step
+    }
+    let end = len
+    while end > start {
+        let cs = end - 1u64
+        while cs > start && (bytes[cs] & 0xC0u8) == 0x80u8 {
+            cs = cs - 1u64
+        }
+        let (c, _) = decode_utf8_at(bytes.view_of(), cs)
+        if !is_js_space(c) { break }
+        end = cs
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    if end > start {
+        out.push_bytes(bytes.view_of()[start..end])
+    }
+    out.into_str_lossy()
+}
+
+pub fn utf16_len(s: str) -> u64 {
+    let bytes = std.bytes.of_str(s)
+    let units: u64 = 0u64
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if (b & 0xC0u8) == 0x80u8 { continue }
+        units = units + (if b >= 0xF0u8 { 2u64 } else { 1u64 })
+    }
+    units
+}
+
+pub fn split_ws_unicode(s: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = bytes.len()
+    while i < n {
+        while i < n {
+            let (c, step) = decode_utf8_at(bytes.view_of(), i)
+            if step == 0u64 || !is_unicode_space(c) { break }
+            i = i + step
+        }
+        if i >= n { break }
+        let start = i
+        while i < n {
+            let (c, step) = decode_utf8_at(bytes.view_of(), i)
+            if step == 0u64 || is_unicode_space(c) { break }
+            i = i + step
+        }
+        let w = std.bytes.Bytes.with_capacity(i - start)
+        w.push_bytes(bytes.view_of()[start..i])
+        let ws = w.into_str_lossy()
+        if !ws.is_empty() {
+            out.push(move ws)
+        }
+    }
+    out
+}
+
+pub fn collapse_ws_unicode(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0u64
+    let n = bytes.len()
+    let pending_space = false
+    while i < n {
+        let (c, step) = decode_utf8_at(bytes.view_of(), i)
+        if step == 0u64 { break }
+        if is_unicode_space(c) {
+            if !out.is_empty() {
+                pending_space = true
+            }
+        } else {
+            if pending_space {
+                out.push_byte(32u8)
+                pending_space = false
+            }
+            push_utf8_scalar(mut out, c)
+        }
+        i = i + step
+    }
+    out.into_str_lossy()
+}
+
+pub fn count_ws_words(s: str) -> u64 {
+    let bytes = std.bytes.of_str(s)
+    let count: u64 = 0u64
+    let in_word = false
+    let i: u64 = 0u64
+    let n = bytes.len()
+    while i < n {
+        let (c, step) = decode_utf8_at(bytes.view_of(), i)
+        if step == 0u64 { break }
+        if is_unicode_space(c) {
+            in_word = false
+        } else if !in_word {
+            count = count + 1u64
+            in_word = true
+        }
+        i = i + step
+    }
+    count
+}

@@ -1,0 +1,1033 @@
+namespace core;
+
+// Body-only page context, 467/473-column window matrix, and 45-column edge evidence.
+// Exact port of WebSift features.rs.
+
+pub struct FeatureInput {
+    blocks: Vec<Block>,
+    page: Vec<f32>,
+    rows: Vec<Vec<f32>>,
+    ids: Vec<u64>,
+    cards: Vec<bool>,
+    has_prose: bool,
+    prose_start: u64,
+    prose_end: u64,
+    meta: Metadata,
+    has_heading: bool,
+    heading: u64,
+}
+
+fn ff(x: bool) -> f64 { if x { 1.0 } else { 0.0 } }
+fn flog(x: u64) -> f64 { std.f64.log1p(x.to_f64()) }
+fn fratio(a: u64, b: u64) -> f64 {
+    let den: u64 = if b > 1u64 { b } else { 1u64 }
+    a.to_f64() / den.to_f64()
+}
+
+fn any_chrome(ctx: Context, keys: [str]) -> bool {
+    for i in 0u64..keys.len() {
+        if has_chrome_flag(ctx, keys[i]) { return true }
+    }
+    false
+}
+
+fn any_ext(ctx: Context, keys: [str]) -> bool {
+    for i in 0u64..keys.len() {
+        if has_ext_flag(ctx, keys[i]) { return true }
+    }
+    false
+}
+
+fn feat_tokens(s: str) -> Vec<str> {
+    let low = to_lower_unicode(s)
+    let bytes = std.bytes.of_str(low)
+    let bv = bytes.view_of()
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let in_tok = false
+    let i: u64 = 0u64
+    while i < bv.len() {
+        let (c, step) = decode_utf8_at(bv, i)
+        if step == 0u64 { break }
+        if is_unicode_alnum(c) {
+            if !in_tok {
+                start = i
+                in_tok = true
+            }
+        } else if in_tok {
+            let buf = std.bytes.Bytes.with_capacity(i - start)
+            buf.push_bytes(bv[start..i])
+            let tok = buf.into_str_lossy()
+            if !tok.is_empty() { out.push(move tok) }
+            in_tok = false
+        }
+        i = i + step
+    }
+    if in_tok {
+        let buf = std.bytes.Bytes.with_capacity(bv.len() - start)
+        buf.push_bytes(bv[start..bv.len()])
+        let tok = buf.into_str_lossy()
+        if !tok.is_empty() { out.push(move tok) }
+    }
+    out.sort()
+    out
+}
+
+fn feat_sim(a: [str], b: [str]) -> f64 {
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    let n: u64 = 0u64
+    while i < a.len() && j < b.len() {
+        if a[i] < b[j] {
+            i = i + 1u64
+        } else if a[i] > b[j] {
+            j = j + 1u64
+        } else {
+            i = i + 1u64
+            j = j + 1u64
+            n = n + 1u64
+        }
+    }
+    fratio(2u64 * n, a.len() + b.len())
+}
+
+fn seg_script(c: u32) -> u8 {
+    if (c >= 0x4E00u32 && c <= 0x9FFFu32) || (c >= 0x3400u32 && c <= 0x4DBFu32) { return 1u8 }
+    if c >= 0x3041u32 && c <= 0x3096u32 { return 2u8 }
+    if c >= 0x30A1u32 && c <= 0x30FFu32 { return 3u8 }
+    if is_unicode_alnum(c) { return 4u8 }
+    0u8
+}
+
+fn is_zh_single(c: u32) -> bool {
+    // "在的了和是上下中有为对这那也不把从将到就被而或于及等"
+    c == 0x5728u32 || c == 0x7684u32 || c == 0x4E86u32 || c == 0x548Cu32 || c == 0x662Fu32
+        || c == 0x4E0Au32 || c == 0x4E0Bu32 || c == 0x4E2Du32 || c == 0x6709u32 || c == 0x4E3Au32
+        || c == 0x5BF9u32 || c == 0x8FD9u32 || c == 0x90A3u32 || c == 0x4E5Fu32 || c == 0x4E0Du32
+        || c == 0x628Au32 || c == 0x4ECEu32 || c == 0x5C06u32 || c == 0x5230u32 || c == 0x5C31u32
+        || c == 0x88ABu32 || c == 0x800Cu32 || c == 0x6216u32 || c == 0x4E8Eu32 || c == 0x53CAu32
+        || c == 0x7B49u32
+}
+
+fn starts_with_at(bv: [u8], pos: u64, lit: str) -> bool {
+    let n = lit.len()
+    if pos + n > bv.len() { return false }
+    for k in 0u64..n {
+        if bv[pos + k] != lit.byte(k) { return false }
+    }
+    true
+}
+
+fn segment_block(mut b: Block) {
+    let len = utf16_len(b.text)
+    if len < 10u64 || b.word_count * 6u64 > len { return }
+    let bytes = std.bytes.of_str(b.text)
+    let bv = bytes.view_of()
+    let consec: u64 = 0u64
+    let has_cjk_run = false
+    let jp = false
+    let scan: u64 = 0u64
+    while scan < bv.len() {
+        let (c, step) = decode_utf8_at(bv, scan)
+        if step == 0u64 { break }
+        let k = seg_script(c)
+        if k >= 1u8 && k <= 3u8 {
+            consec = consec + 1u64
+            if consec >= 4u64 { has_cjk_run = true }
+            if k == 2u8 || k == 3u8 { jp = true }
+        } else {
+            consec = 0u64
+        }
+        scan = scan + step
+    }
+    if !has_cjk_run { return }
+    let count: u64 = 0u64
+    let units: u64 = 0u64
+    let pos: u64 = 0u64
+    let zh_cls: Vec<str> = ["一个", "一座", "一只", "一条", "一本", "一种", "一张"]
+    let jp_stop: Vec<str> = [
+        "から", "まで", "ます", "です", "なる", "ない", "いる", "ある",
+        "ので", "れる", "った", "って", "たい", "この", "その", "ため",
+    ]
+    while pos < bv.len() {
+        if units >= 8192u64 { break }
+        let (ch, step) = decode_utf8_at(bv, pos)
+        if step == 0u64 { break }
+        let k = seg_script(ch)
+        let size = step
+        let tail_pos = pos + step
+        if k != 0u8 { count = count + 1u64 }
+        if k == 1u8 && !jp {
+            if !is_zh_single(ch) && tail_pos < bv.len() {
+                let (tc, _) = decode_utf8_at(bv, tail_pos)
+                if seg_script(tc) == 1u8 && !is_zh_single(tc) {
+                    let is_cls = for ci in 0u64..zh_cls.len() {
+                        if starts_with_at(bv, tail_pos, zh_cls[ci]) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !is_cls { size = size + 3u64 }
+                }
+            }
+        } else if k == 2u8 {
+            for ji in 0u64..jp_stop.len() {
+                if starts_with_at(bv, pos, jp_stop[ji]) {
+                    size = jp_stop[ji].len()
+                    break
+                }
+            }
+        } else if k != 0u8 {
+            let cur = tail_pos
+            while cur < bv.len() {
+                if k == 1u8 && size >= 6u64 { break }
+                let (tc, ts) = decode_utf8_at(bv, cur)
+                if ts == 0u64 || seg_script(tc) != k { break }
+                size = size + ts
+                cur = cur + ts
+            }
+            if k == 1u8 && starts_with_at(bv, pos + size, "じ") {
+                size = size + 3u64
+            }
+        }
+        let end_pos = if pos + size <= bv.len() { pos + size } else { bv.len() }
+        let up = pos
+        while up < end_pos {
+            let (uc, us) = decode_utf8_at(bv, up)
+            if us == 0u64 { break }
+            units = units + (if uc >= 0x10000u32 { 2u64 } else { 1u64 })
+            up = up + us
+        }
+        pos = end_pos
+    }
+    if count > b.word_count {
+        b.word_count = count
+    }
+}
+
+@derive(Copy)
+struct NodeInfo {
+    main: bool,
+    aside: bool,
+    form: bool,
+    button: bool,
+    sr: bool,
+    bio: bool,
+    article: u64,
+}
+
+fn strip_dash_underscore_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 45u8 || b == 95u8 { continue }
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+fn build_node_info(doc: Document) -> Vec<NodeInfo> {
+    let d = doc.nodes.view_of()
+    let out: Vec<NodeInfo> = Vec.with_capacity(d.len())
+    for i in 0u64..d.len() {
+        let n = d[i]
+        let x = if i == 0u64 {
+            NodeInfo { main: false, aside: false, form: false, button: false, sr: false, bio: false, article: 0u64 }
+        } else {
+            out[n.parent]
+        }
+        let role = n.attr("role")
+        if n.tag == "main" || role == "main" { x.main = true }
+        if n.tag == "aside" || role == "complementary" { x.aside = true }
+        if n.tag == "form" || role == "search" { x.form = true }
+        if n.tag == "button" || role == "button" { x.button = true }
+        if n.tag == "article" { x.article = i }
+        let cls_list = split_ws_unicode(n.attr("class"))
+        for ci in 0u64..cls_list.len() {
+            let c = strip_dash_underscore_lower(cls_list[ci])
+            if c == "sronly" || c == "visuallyhidden" || c == "screenreadertext"
+                || c == "screenreaderonly" || c == "a11yhidden" || c == "uvisuallyhidden"
+                || c == "offscreen"
+            {
+                x.sr = true
+            }
+            if c == "bio" || c == "avatar" || c == "authorcard" || c == "authorinfo" || c == "aboutauthor" {
+                x.bio = true
+            }
+        }
+        out.push(x)
+    }
+    out
+}
+
+fn compute_cards(doc: Document, ids: [u64], blocks: [Block], info: [NodeInfo]) -> (u64, f64, Vec<bool>) {
+    let d = doc.nodes.view_of()
+    let n_nodes = d.len()
+    let s0: Vec<u64> = Vec.with_capacity(n_nodes)
+    let s1: Vec<u64> = Vec.with_capacity(n_nodes)
+    let s2: Vec<u64> = Vec.with_capacity(n_nodes)
+    let s3: Vec<u64> = Vec.with_capacity(n_nodes)
+    let s4: Vec<u64> = Vec.with_capacity(n_nodes)
+    let s5: Vec<u64> = Vec.with_capacity(n_nodes)
+    let seen: Vec<bool> = Vec.with_capacity(n_nodes)
+    for _ in 0u64..n_nodes {
+        s0.push(0u64); s1.push(0u64); s2.push(0u64)
+        s3.push(0u64); s4.push(0u64); s5.push(0u64)
+        seen.push(false)
+    }
+    let groups: std.Map<str, Vec<u64>> = std.Map.new()
+    for bi in 0u64..ids.len() {
+        let id = ids[bi]
+        let b = blocks[bi]
+        if b.context.is_hidden || info[id].sr || b.context.in_nav { continue }
+        let h: u64 = if is_heading_tag(b.tag) { 1u64 } else { 0u64 }
+        let has_dt: u64 = if has_ext_flag(b.context, "date") || has_ext_flag(b.context, "time")
+            || (b.text.len() < 201u64 && normalize_date(b.text) is .Some(_))
+        { 1u64 } else { 0u64 }
+        let cur = id
+        let depth: u64 = 0u64
+        while cur != 0u64 && depth < 8u64 {
+            let v = d[cur]
+            if v.tag == "body" || v.tag == "html" { break }
+            let is_cand = v.tag == "li" || v.tag == "article" || v.tag == "div" || v.tag == "section"
+            if is_cand && v.parent != 0u64 && d[v.parent].tag != "html" {
+                if !seen[cur] {
+                    seen[cur] = true
+                    let gkey = "${v.parent}\x00${v.tag}\x00${v.attr("class").trim()}"
+                    groups.push_entry(move gkey, cur)
+                }
+                s0[cur] = s0[cur] + b.word_count
+                s1[cur] = s1[cur] + 1u64
+                s2[cur] = s2[cur] + b.link_count
+                s3[cur] = s3[cur] + h
+                if b.link_count + b.link_word_count > 0u64 {
+                    s4[cur] = s4[cur] + h
+                }
+                if has_dt != 0u64 {
+                    s5[cur] = 1u64
+                }
+                depth = depth + 1u64
+            }
+            cur = v.parent
+        }
+    }
+    let yes: Vec<bool> = Vec.with_capacity(n_nodes)
+    for _ in 0u64..n_nodes { yes.push(false) }
+    let heads: u64 = 0u64
+    let linked: u64 = 0u64
+    let card_count: u64 = 0u64
+    let gvals = groups.values()
+    for gi in 0u64..gvals.len() {
+        let group = gvals[gi]
+        let kept: Vec<u64> = []
+        for ii in 0u64..group.len() {
+            let nid = group[ii]
+            let tag = d[nid].tag
+            let has_cls = !d[nid].attr("class").trim().is_empty()
+            let w = s0[nid]
+            let n = s1[nid]
+            let l = s2[nid]
+            let h = s3[nid]
+            let lh = s4[nid]
+            let dt = s5[nid]
+            let ok_tag = if tag == "article" {
+                h + dt > 0u64 || n >= 2u64
+            } else if tag == "li" {
+                h > 0u64 || (n >= 2u64 && (dt > 0u64 || (has_cls && w >= 6u64)))
+            } else {
+                (h > 0u64 && (has_cls || lh > 0u64)) || (has_cls && dt > 0u64 && n >= 2u64)
+            }
+            if l > 0u64 && w >= 2u64 && w <= 260u64 && ok_tag {
+                kept.push(nid)
+            }
+        }
+        if kept.len() >= 3u64 {
+            for ki in 0u64..kept.len() {
+                let nid = kept[ki]
+                heads = heads + s3[nid]
+                linked = linked + s4[nid]
+                yes[nid] = true
+                card_count = card_count + 1u64
+            }
+        }
+    }
+    let inside: Vec<bool> = Vec.with_capacity(n_nodes)
+    for i in 0u64..n_nodes {
+        let hit = yes[i] || (i > 0u64 && inside[d[i].parent])
+        inside.push(hit)
+    }
+    let card_blocks: Vec<bool> = Vec.with_capacity(ids.len())
+    for bi in 0u64..ids.len() {
+        card_blocks.push(inside[ids[bi]])
+    }
+    (card_count, fratio(linked, heads), move card_blocks)
+}
+
+fn count_sentences(s: str) -> u64 {
+    let words = split_ws_unicode(s)
+    let n: u64 = 0u64
+    for i in 0u64..words.len() {
+        let w = words[i]
+        if w.is_empty() { continue }
+        let lb = w.byte(w.len() - 1u64)
+        if lb == 46u8 || lb == 33u8 || lb == 63u8 {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+fn is_prose_tag(tag: str) -> bool {
+    tag == "p" || tag == "blockquote" || tag == "li" || tag == "div"
+        || tag == "section" || tag == "dd" || tag == "#inline"
+}
+
+fn is_prose_block(b: Block, x: NodeInfo) -> bool {
+    let c = b.context
+    let bad_chrome: Vec<str> = [
+        "related", "recommend", "promo", "comment", "subscribe", "newsletter",
+        "cookie", "consent", "modal", "popup", "menu", "breadcrumb", "drawer", "pagination",
+    ]
+    if c.is_hidden || x.sr || c.in_nav || c.in_footer || x.form || x.button
+        || any_chrome(c, bad_chrome.view_of())
+    {
+        return false
+    }
+    let w = b.word_count
+    let l = fratio(b.link_word_count, w)
+    if b.tag == "pre" {
+        return w >= 8u64 && l < 0.3
+    }
+    if is_prose_tag(b.tag) {
+        return (w >= 15u64 && l < 0.45) || (w >= 10u64 && l < 0.25 && count_sentences(b.text) > 0u64)
+    }
+    false
+}
+
+fn has_any_substr(t: str, needles: [str]) -> bool {
+    for i in 0u64..needles.len() {
+        if t.contains(needles[i]) { return true }
+    }
+    false
+}
+
+fn has_ascii_digit(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 { return true }
+    }
+    false
+}
+
+fn strip_prefix_str(s: str, pfx: str) -> str {
+    if s.starts_with(pfx) {
+        let sb = std.bytes.of_str(s)
+        let out = std.bytes.Bytes.with_capacity(sb.len() - pfx.len())
+        out.push_bytes(sb.view_of()[pfx.len()..sb.len()])
+        return try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+    }
+    s.clone()
+}
+
+fn strip_suffix_str(s: str, sfx: str) -> str {
+    if s.ends_with(sfx) {
+        let sb = std.bytes.of_str(s)
+        let out = std.bytes.Bytes.with_capacity(sb.len() - sfx.len())
+        out.push_bytes(sb.view_of()[0u64..(sb.len() - sfx.len())])
+        return try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+    }
+    s.clone()
+}
+
+fn compute_signals(b: Block, cc: u64) -> Vec<f64> {
+    let w = b.word_count
+    let t = std.text.ascii_lower_str(b.text)
+    let time_s = strip_prefix_str(t, "est. ")
+    let dpos: u64 = 0u64
+    while dpos < time_s.len() {
+        let ch = time_s.byte(dpos)
+        if ch >= 48u8 && ch <= 57u8 { dpos = dpos + 1u64 } else { break }
+    }
+    let time_tail = if dpos > 0u64 {
+        let tb = std.bytes.of_str(time_s)
+        let out = std.bytes.Bytes.with_capacity(tb.len() - dpos)
+        out.push_bytes(tb.view_of()[dpos..tb.len()])
+        out.into_str_lossy()
+    } else {
+        time_s.clone()
+    }
+    let tt = time_tail.trim()
+    let tlen = tt.len()
+    let t_unit = strip_suffix_str(strip_suffix_str(tt, " read"), " to")
+    let is_rt = cc <= 40u64 && tlen < t.len() && (
+        t_unit == "min" || t_unit == "mins" || t_unit == "minute" || t_unit == "minutes"
+        || t_unit == "hr" || t_unit == "hrs" || t_unit == "hour" || t_unit == "hours"
+    )
+    let author_keys: Vec<str> = [
+        "written by", "authored by", "posted by", "published by", "author:",
+        "authors:", "contributor:", "contributors:", "about the author",
+    ]
+    let legal_keys: Vec<str> = [
+        "©", "copyright", "all rights reserved", "privacy policy", "terms of service",
+        "terms of use", "cookie policy", "cookie settings", "cookie preferences",
+    ]
+    let cta_keys: Vec<str> = [
+        "subscribe", "sign up", "newsletter", "get notified", "join our", "follow us",
+        "download now", "download the", "try free", "try for free", "book a demo",
+        "start free trial", "start a free trial", "leave a comment", "leave a reply",
+        "get started for free", "request a demo",
+    ]
+    let nav_keys: Vec<str> = [
+        "previous article", "previous post", "previous story", "next article",
+        "next post", "next story", "older post", "newer post", "back to blog",
+        "back to all", "back to top", "back to home", "read more", "continue reading",
+        "related article", "related post", "related stories", "recommended for you",
+        "recommended reading", "recommended post", "more from", "you might also like",
+    ]
+    let share_keys: Vec<str> = [
+        "share this", "share on", "share via", "copy link", "tag:", "tags:",
+        "categories:", "filed under", "posted in", "topic:", "topics:", "tweet this",
+    ]
+    [
+        ff(cc <= 300u64 && (has_ext_flag(b.context, "time") || (has_ascii_digit(t) && normalize_date(t) is .Some(_)))),
+        ff(w <= 40u64 && (t.starts_with("by") || t.starts_with("par ") || has_any_substr(t, author_keys.view_of()))),
+        ff(cc <= 300u64 && has_any_substr(t, legal_keys.view_of())),
+        ff(w <= 45u64 && has_any_substr(t, cta_keys.view_of())),
+        ff(w <= 30u64 && has_any_substr(t, nav_keys.view_of())),
+        ff(w <= 30u64 && has_any_substr(t, share_keys.view_of())),
+        ff(is_rt),
+    ]
+}
+
+fn tag_bucket(t: str) -> u64 {
+    if t == "p" { return 0u64 }
+    if t == "h1" { return 1u64 }
+    if t == "h2" { return 2u64 }
+    if t == "h3" { return 3u64 }
+    if t == "h4" || t == "h5" || t == "h6" { return 4u64 }
+    if t == "pre" { return 5u64 }
+    if t == "blockquote" { return 6u64 }
+    if t == "li" { return 7u64 }
+    if t == "table" { return 8u64 }
+    if t == "figcaption" { return 9u64 }
+    if t == "div" || t == "section" || t == "article" || t == "main"
+        || t == "aside" || t == "header" || t == "footer" || t == "address"
+    { return 10u64 }
+    if t == "#inline" { return 11u64 }
+    if t == "dt" || t == "dd" { return 12u64 }
+    69u64
+}
+
+fn is_punct_char(c: u32) -> bool {
+    c == 46u32 || c == 44u32 || c == 59u32 || c == 58u32 || c == 33u32
+        || c == 63u32 || c == 39u32 || c == 34u32 || c == 40u32 || c == 41u32 || c == 45u32
+}
+
+fn has_currency(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    let bv = bytes.view_of()
+    let i: u64 = 0u64
+    while i < bv.len() {
+        let (c, step) = decode_utf8_at(bv, i)
+        if step == 0u64 { break }
+        if c == 36u32 || c == 0x20ACu32 || c == 0xA3u32 || c == 0xA5u32 || c == 0x20B9u32 {
+            return true
+        }
+        i = i + step
+    }
+    false
+}
+
+fn make_zero_row(width: u64) -> Vec<f64> {
+    let r: Vec<f64> = Vec.with_capacity(width)
+    for _ in 0u64..width { r.push(0.0) }
+    r
+}
+
+pub fn build_features(doc: Document, mc: bool) -> FeatureInput {
+    let pairs = indexed_blocks(doc)
+    let ids: Vec<u64> = Vec.with_capacity(pairs.len())
+    let blocks: Vec<Block> = Vec.with_capacity(pairs.len())
+    for pi in 0u64..pairs.len() {
+        let (nid, blk) = pairs[pi]
+        ids.push(nid)
+        let b = blk.clone()
+        segment_block(mut b)
+        blocks.push(move b)
+    }
+    let meta = extract_metadata(doc)
+    let d = doc.nodes.view_of()
+    let info = build_node_info(doc)
+    let n = blocks.len()
+    let (card_count, card_frac, cards) = compute_cards(doc, ids.view_of(), blocks.view_of(), info.view_of())
+
+    let ps: Vec<u64> = []
+    let words: u64 = 0u64
+    let links: u64 = 0u64
+    let lw: u64 = 0u64
+    let vis: u64 = 0u64
+    let h1: u64 = 0u64
+    let h23: u64 = 0u64
+    let hmax: u64 = 0u64
+    let np: u64 = 0u64
+    let long_n: u64 = 0u64
+    let has_start = false
+    let start_i: u64 = 0u64
+    let best_run: u64 = 0u64
+    let cur_run: u64 = 0u64
+    let gap: u64 = 0u64
+    let has_first = false
+    let first_i: u64 = 0u64
+    let end_i: u64 = 0u64
+
+    let parent_counts: Vec<u64> = Vec.with_capacity(d.len())
+    for _ in 0u64..d.len() { parent_counts.push(0u64) }
+    let text_counts: std.Map<str, u64> = std.Map.new()
+    let local0: Vec<f64> = Vec.with_capacity(n)
+    let local1: Vec<f64> = Vec.with_capacity(n)
+    let local2: Vec<f64> = Vec.with_capacity(n)
+
+    let bad_run_chrome: Vec<str> = ["comment", "related", "recommend"]
+    for i in 0u64..n {
+        let id = ids[i]
+        let b = blocks[i]
+        let c = b.context
+        let w = b.word_count
+        let par = d[id].parent
+        parent_counts[par] = parent_counts[par] + 1u64
+        let prev_cnt = match text_counts.lookup_str(b.text) { .Some(v) => v, .None => 0u64 }
+        let _ = text_counts.put(b.text.clone(), prev_cnt + 1u64)
+        let pr = is_prose_block(b, info[id])
+        local0.push(flog(w))
+        local1.push(fratio(b.link_word_count, w))
+        local2.push(ff(pr))
+        if !c.is_hidden && !info[id].sr {
+            vis = vis + 1u64
+            words = words + w
+            links = links + b.link_count
+            lw = lw + b.link_word_count
+            if b.tag == "p" {
+                ps.push(w)
+            } else if b.tag == "h1" {
+                h1 = h1 + 1u64
+                if !c.in_nav && !c.in_footer && w > hmax { hmax = w }
+            } else if b.tag == "h2" || b.tag == "h3" {
+                h23 = h23 + 1u64
+            }
+        }
+        if pr { np = np + 1u64 }
+        if pr && w >= 20u64 { long_n = long_n + 1u64 }
+        if pr && !cards[i] {
+            if !has_start {
+                start_i = i
+                has_start = true
+            }
+            cur_run = cur_run + w
+            gap = 0u64
+            if cur_run > best_run {
+                best_run = cur_run
+                first_i = start_i
+                has_first = true
+                end_i = i
+            }
+        } else {
+            gap = gap + 1u64
+            if gap > 5u64 || c.in_nav || c.in_footer || any_chrome(c, bad_run_chrome.view_of()) || cards[i] {
+                has_start = false
+                cur_run = 0u64
+            }
+        }
+    }
+    ps.sort()
+    let median: f64 = if ps.is_empty() {
+        0.0
+    } else {
+        (ps[ps.len() / 2u64] + ps[(ps.len() - 1u64) / 2u64]).to_f64() / 2.0
+    }
+    let (articles_cnt, times_cnt) = geo_tag_counts(doc)
+    let ld_has_art = false
+    let ld_has_auth = false
+    let ld_has_date = false
+    let headline = ""
+    for ai in 0u64..meta.articles.len() {
+        let a = meta.articles[ai]
+        if a.article { ld_has_art = true }
+        if !a.author.is_empty() { ld_has_auth = true }
+        if !a.published.is_empty() || !a.other_date.is_empty() { ld_has_date = true }
+        if headline.is_empty() && !a.headline.is_empty() { headline = a.headline.clone() }
+    }
+    let denom: u64 = if n > 1u64 { n - 1u64 } else { 1u64 }
+    let first_frac: f64 = if has_first { fratio(first_i, denom) } else { 1.0 }
+    let max_p: u64 = if ps.is_empty() { 0u64 } else { ps[ps.len() - 1u64] }
+    let non_link_total = if words >= lw { words - lw } else { 0u64 }
+    let wpl = fratio(non_link_total, links)
+    let wpl_norm = (if wpl < 50.0 { wpl } else { 50.0 }) / 50.0
+    let ppl = fratio(ps.len(), links)
+    let ppl_norm = (if ppl < 10.0 { ppl } else { 10.0 }) / 10.0
+    let page_f64: Vec<f64> = [
+        flog(words), flog(n), fratio(lw, words), fratio(np, vis),
+        flog(best_run), flog(max_p), std.f64.log1p(median), flog(long_n),
+        flog(h1), flog(h23), articles_cnt, times_cnt,
+        flog(card_count), card_frac,
+        ff(meta.og_article), ff(ld_has_art), ff(ld_has_auth), ff(ld_has_date),
+        ff(meta.published), 0.0, flog(hmax), first_frac, wpl_norm, ppl_norm,
+    ]
+    let page: Vec<f32> = Vec.with_capacity(24u64)
+    for pi in 0u64..24u64 { page.push(page_f64[pi].to_f32()) }
+
+    let refs: Vec<Vec<str>> = []
+    if !meta.og.is_empty() { refs.push(feat_tokens(meta.og)) }
+    if !meta.title.is_empty() { refs.push(feat_tokens(meta.title)) }
+    if !meta.twitter.is_empty() { refs.push(feat_tokens(meta.twitter)) }
+    if !headline.is_empty() { refs.push(feat_tokens(headline)) }
+
+    let has_heading = false
+    let heading: u64 = 0u64
+    let best_score: f64 = std.f64.NEG_INFINITY
+    let head_chrome: Vec<str> = ["related", "recommend", "promo", "sidebar"]
+    for i in 0u64..n {
+        let b = blocks[i]
+        let base_s: f64 = if b.tag == "h1" { 3.0 }
+            else if b.tag == "h2" { 1.2 }
+            else if b.tag == "h3" { 0.5 }
+            else { continue }
+        let wc = count_ws_words(b.text)
+        let c = b.context
+        let x = info[ids[i]]
+        if wc > 45u64 || c.is_hidden { continue }
+        let tok = feat_tokens(b.text)
+        let sim: f64 = 0.0
+        for ri in 0u64..refs.len() {
+            let sv = feat_sim(tok.view_of(), refs[ri].view_of())
+            if sv > sim { sim = sv }
+        }
+        let sc = base_s - 0.5 * ff(x.sr) - 4.0 * ff(c.in_nav) - 3.0 * ff(c.in_footer || x.aside)
+            + 0.8 * ff(c.in_article || x.main) - 2.5 * ff(cards[i])
+            - 3.0 * ff(any_chrome(c, head_chrome.view_of()))
+            + 0.7 * ff(has_first && i <= first_i)
+            + 0.6 * ff(wc >= 3u64) - 1.5 * ff(wc <= 2u64 && b.link_count > 0u64)
+            - 0.8 * fratio(i, n) + 5.0 * sim
+        if sc > best_score {
+            has_heading = true
+            heading = i
+            best_score = sc
+        }
+    }
+    let bt: Vec<str> = if has_heading {
+        feat_tokens(blocks[heading].text)
+    } else if !refs.is_empty() {
+        refs[0].clone()
+    } else {
+        []
+    }
+    let og_tok: Vec<str> = feat_tokens(if meta.og.is_empty() { meta.title } else { meta.og })
+
+    let top: Vec<u64> = []
+    for i in 0u64..d.len() {
+        if d[i].tag == "article" && info[d[i].parent].article == 0u64 {
+            top.push(i)
+        }
+    }
+    let has_primary = false
+    let primary: u64 = 0u64
+    if has_heading && info[ids[heading]].article != 0u64 {
+        primary = info[ids[heading]].article
+        has_primary = true
+    } else if !top.is_empty() {
+        primary = top[0]
+        has_primary = true
+    }
+    let secondary: Vec<bool> = Vec.with_capacity(d.len())
+    for _ in 0u64..d.len() { secondary.push(false) }
+    if top.len() > 1u64 {
+        for ti in 0u64..top.len() {
+            let aid = top[ti]
+            if has_primary && aid == primary { continue }
+            for k in aid..d[aid].end {
+                if d[k].tag == "header" || d[k].tag == "footer" {
+                    secondary[aid] = true
+                    break
+                }
+            }
+        }
+    }
+
+    let width: u64 = if mc { 473u64 } else { 467u64 }
+    let rows64: Vec<Vec<f64>> = Vec.with_capacity(n)
+    for _ in 0u64..n { rows64.push(make_zero_row(width)) }
+    geo_fill(doc, ids.view_of(), blocks.view_of(), mut rows64)
+
+    let cum: u64 = 0u64
+    let c_menu: Vec<str> = ["menu", "breadcrumb", "drawer"]
+    let c_rel: Vec<str> = ["related", "recommend", "promo", "sidebar"]
+    let c_foot: Vec<str> = ["footer"]
+    let c_comm: Vec<str> = ["comment"]
+    let c_share: Vec<str> = ["share", "social"]
+    let c_modal: Vec<str> = [
+        "subscribe", "newsletter", "consent", "cookie", "modal",
+        "popup", "overlay", "toast", "backdrop", "lightbox",
+    ]
+    let c_pag: Vec<str> = ["pagination"]
+    let e_auth: Vec<str> = ["author", "byline"]
+    let e_body: Vec<str> = ["entry-content", "post-content", "article-body"]
+    let e_meta: Vec<str> = ["author", "byline", "date", "publish", "time", "headline", "title"]
+
+    for i in 0u64..n {
+        let id = ids[i]
+        let b = blocks[i]
+        let x = info[id]
+        let c = b.context
+        let w = b.word_count
+        let tb = tag_bucket(b.tag)
+        if tb < 13u64 { rows64[i][tb] = 1.0 }
+        let cc = utf16_len(b.text)
+        let tb_bytes = std.bytes.of_str(b.text)
+        let tbv = tb_bytes.view_of()
+        let ulen: u64 = 0u64
+        let sample_end: u64 = 0u64
+        let alpha: u64 = 0u64
+        let upper: u64 = 0u64
+        let digits: u64 = 0u64
+        let punct: u64 = 0u64
+        while sample_end < tbv.len() {
+            let (ch, step) = decode_utf8_at(tbv, sample_end)
+            if step == 0u64 { break }
+            ulen = ulen + (if ch >= 0x10000u32 { 2u64 } else { 1u64 })
+            if ulen > 512u64 { break }
+            if is_unicode_alpha(ch) { alpha = alpha + 1u64 }
+            if is_unicode_upper(ch) { upper = upper + 1u64 }
+            if ch >= 48u32 && ch <= 57u32 { digits = digits + 1u64 }
+            if is_punct_char(ch) { punct = punct + 1u64 }
+            sample_end = sample_end + step
+        }
+        let sbuf = std.bytes.Bytes.with_capacity(sample_end)
+        sbuf.push_bytes(tbv[0u64..sample_end])
+        let sample = sbuf.into_str_lossy()
+        let size: u64 = if cc < 1u64 { 1u64 } else if cc > 512u64 { 512u64 } else { cc }
+        let cpw = fratio(cc, w)
+        let has_code_desc = for k in id..d[id].end {
+            if d[k].code { break true }
+        } else {
+            false
+        }
+        rows64[i][13u64] = flog(cc)
+        rows64[i][14u64] = local0[i]
+        rows64[i][15u64] = (if cpw < 30.0 { cpw } else { 30.0 }) / 10.0
+        rows64[i][16u64] = flog(count_sentences(sample))
+        rows64[i][17u64] = fratio(punct, size)
+        rows64[i][18u64] = fratio(digits, size)
+        rows64[i][19u64] = fratio(upper, alpha)
+        rows64[i][20u64] = local1[i]
+        rows64[i][21u64] = flog(b.link_count)
+        rows64[i][22u64] = ff(b.link_count == 1u64 && b.link_word_count >= w && w > 0u64)
+        rows64[i][23u64] = ff(has_code_desc)
+
+        rows64[i][24u64] = ff(c.in_article)
+        rows64[i][25u64] = ff(x.main)
+        rows64[i][26u64] = ff(c.in_header)
+        rows64[i][27u64] = ff(c.in_footer)
+        rows64[i][28u64] = ff(x.aside)
+        rows64[i][29u64] = ff(c.in_nav)
+        rows64[i][30u64] = ff(x.form)
+        rows64[i][31u64] = ff(d[id].code)
+        rows64[i][32u64] = ff(x.button)
+        rows64[i][33u64] = ff(c.is_hidden)
+        rows64[i][34u64] = ff(x.sr)
+        rows64[i][35u64] = ff(any_chrome(c, c_menu.view_of()))
+        rows64[i][36u64] = ff(any_chrome(c, c_rel.view_of()))
+        rows64[i][37u64] = ff(any_chrome(c, c_foot.view_of()))
+        rows64[i][38u64] = ff(any_chrome(c, c_comm.view_of()))
+        rows64[i][39u64] = ff(any_chrome(c, c_share.view_of()))
+        rows64[i][40u64] = ff(any_chrome(c, c_modal.view_of()))
+        rows64[i][41u64] = ff(x.bio || any_ext(c, e_auth.view_of()))
+        rows64[i][42u64] = ff(any_chrome(c, c_pag.view_of()))
+        rows64[i][43u64] = ff(any_ext(c, e_body.view_of()))
+        rows64[i][44u64] = ff(any_ext(c, e_meta.view_of()))
+
+        let dd = if b.dom_depth < 30u64 { b.dom_depth } else { 30u64 }
+        rows64[i][45u64] = fratio(dd, 30u64)
+        rows64[i][46u64] = fratio(i, denom)
+        let cr = fratio(cum, words)
+        rows64[i][47u64] = if cr < 1.0 { cr } else { 1.0 }
+        if has_heading {
+            rows64[i][48u64] = (i.to_f64() - heading.to_f64()) / n.to_f64()
+            rows64[i][49u64] = ff(i < heading)
+            rows64[i][50u64] = ff(i == heading)
+        }
+        if !c.is_hidden && !x.sr { cum = cum + w }
+
+        let prev_lo: u64 = if i >= 3u64 { i - 3u64 } else { 0u64 }
+        let prev_cnt = i - prev_lo
+        let prev_den: f64 = (if prev_cnt > 1u64 { prev_cnt } else { 1u64 }).to_f64()
+        let next_hi = if i + 4u64 < n { i + 4u64 } else { n }
+        let next_lo = if i + 1u64 < n { i + 1u64 } else { n }
+        let next_cnt = next_hi - next_lo
+        let next_den: f64 = (if next_cnt > 1u64 { next_cnt } else { 1u64 }).to_f64()
+        let ps0: f64 = 0.0; let ps1: f64 = 0.0; let ps2: f64 = 0.0
+        for wi in prev_lo..i { ps0 = ps0 + local0[wi]; ps1 = ps1 + local1[wi]; ps2 = ps2 + local2[wi] }
+        let ns0: f64 = 0.0; let ns1: f64 = 0.0; let ns2: f64 = 0.0
+        for wi in next_lo..next_hi { ns0 = ns0 + local0[wi]; ns1 = ns1 + local1[wi]; ns2 = ns2 + local2[wi] }
+        rows64[i][51u64] = ps0 / prev_den
+        rows64[i][52u64] = ns0 / next_den
+        rows64[i][53u64] = ps1 / prev_den
+        rows64[i][54u64] = ns1 / next_den
+        rows64[i][55u64] = ps2 / prev_den
+        rows64[i][56u64] = ns2 / next_den
+
+        let pc = parent_counts[d[id].parent]
+        rows64[i][57u64] = flog(if pc > 0u64 { pc - 1u64 } else { 0u64 })
+        rows64[i][58u64] = ff(cards[i])
+        if w <= 45u64 {
+            let at = feat_tokens(b.text)
+            rows64[i][59u64] = feat_sim(at.view_of(), bt.view_of())
+            rows64[i][60u64] = feat_sim(at.view_of(), og_tok.view_of())
+        }
+        let sig = compute_signals(b, cc)
+        for si in 0u64..7u64 { rows64[i][61u64 + si] = sig[si] }
+        rows64[i][68u64] = ff(secondary[x.article])
+
+        if mc {
+            let wlo: u64 = if i >= 8u64 { i - 8u64 } else { 0u64 }
+            let whi = if i + 9u64 < n { i + 9u64 } else { n }
+            let same_t: u64 = 0u64
+            let h234: u64 = 0u64
+            let li_n: u64 = 0u64
+            for wi in wlo..whi {
+                let wt = blocks[wi].tag
+                if wt == b.tag { same_t = same_t + 1u64 }
+                if wt == "h2" || wt == "h3" || wt == "h4" { h234 = h234 + 1u64 }
+                if wt == "li" { li_n = li_n + 1u64 }
+            }
+            let tc = match text_counts.lookup_str(b.text) { .Some(v) => v, .None => 0u64 }
+            rows64[i][467u64] = same_t.to_f64()
+            rows64[i][468u64] = tc.to_f64()
+            rows64[i][469u64] = ff(has_currency(b.text))
+            rows64[i][470u64] = ff(digits > 0u64 || has_ascii_digit(b.text))
+            rows64[i][471u64] = h234.to_f64()
+            rows64[i][472u64] = li_n.to_f64()
+        }
+    }
+
+    // Cast to f32 before accumulating prefix sums in f64 (exact Rust/JS parity).
+    let rows: Vec<Vec<f32>> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let r32: Vec<f32> = Vec.with_capacity(width)
+        for j in 0u64..width { r32.push(rows64[i][j].to_f32()) }
+        rows.push(move r32)
+    }
+    let prefix: Vec<Vec<f64>> = Vec.with_capacity(n + 1u64)
+    prefix.push(make_zero_row(69u64))
+    for i in 0u64..n {
+        let cur = make_zero_row(69u64)
+        for k in 0u64..69u64 {
+            cur[k] = prefix[i][k] + rows[i][k].to_f64()
+        }
+        prefix.push(move cur)
+    }
+    // Snapshot base 69 cols to avoid borrow aliasing when writing neighbor cols.
+    let base69: Vec<Vec<f32>> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let bvec: Vec<f32> = Vec.with_capacity(69u64)
+        for k in 0u64..69u64 { bvec.push(rows[i][k]) }
+        base69.push(move bvec)
+    }
+    let wins: Vec<u64> = [2u64, 7u64, 15u64]
+    for i in 0u64..n {
+        if i > 0u64 {
+            for k in 0u64..69u64 { rows[i][69u64 + k] = base69[i - 1u64][k] }
+        }
+        if i + 1u64 < n {
+            for k in 0u64..69u64 { rows[i][138u64 + k] = base69[i + 1u64][k] }
+        }
+        for wi in 0u64..3u64 {
+            let kw = wins[wi]
+            let lo: u64 = if i >= kw { i - kw } else { 0u64 }
+            let hi = if i + kw + 1u64 < n { i + kw + 1u64 } else { n }
+            let span_f = (hi - lo).to_f64()
+            let dst = 207u64 + wi * 69u64
+            for k in 0u64..69u64 {
+                rows[i][dst + k] = ((prefix[hi][k] - prefix[lo][k]) / span_f).to_f32()
+            }
+        }
+        for k in 0u64..24u64 {
+            rows[i][414u64 + k] = page[k]
+        }
+    }
+
+    FeatureInput {
+        blocks: move blocks,
+        page: move page,
+        rows: move rows,
+        ids: move ids,
+        cards: move cards,
+        has_prose: has_first,
+        prose_start: first_i,
+        prose_end: end_i,
+        meta: move meta,
+        has_heading: has_heading,
+        heading: heading,
+    }
+}
+
+pub fn build_edges(base: [f32], rows: [Vec<f32>]) -> Vec<Vec<f32>> {
+    let n = base.len()
+    let out: Vec<Vec<f32>> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let r: Vec<f32> = Vec.with_capacity(45u64)
+        for _ in 0u64..45u64 { r.push(0.0f32) }
+        out.push(move r)
+    }
+    let high: f32 = 0.0f32
+    let low: f32 = 0.0f32
+    for i in 0u64..n {
+        let v = base[i]
+        let j = n - 1u64 - i
+        if v > high { high = v }
+        if base[j] > low { low = base[j] }
+        out[i][0] = v
+        out[i][1] = fratio(i, n).to_f32()
+        out[i][2] = high
+        out[j][3] = low
+        for k in 0u64..29u64 {
+            out[i][16u64 + k] = rows[i][438u64 + k]
+        }
+    }
+    let c: Vec<f64> = Vec.with_capacity(n + 1u64)
+    for _ in 0u64..(n + 1u64) { c.push(0.0) }
+    let ks: Vec<u64> = [4u64, 16u64]
+    for mode in 0u64..2u64 {
+        c[0] = 0.0
+        for i in 0u64..n {
+            let add: f64 = if mode == 0u64 { base[i].to_f64() } else { ff(base[i] >= 0.75f32) }
+            c[i + 1u64] = c[i] + add
+        }
+        let total = if c[n] > 0.001 { c[n] } else { 0.001 }
+        for i in 0u64..n {
+            let j = 4u64 + 6u64 * mode
+            for ki in 0u64..2u64 {
+                let kw = ks[ki]
+                let a: u64 = if i >= kw { i - kw } else { 0u64 }
+                let b_hi = if i + kw + 1u64 < n { i + kw + 1u64 } else { n }
+                let da: f64 = (if i > a { i - a } else { 1u64 }).to_f64()
+                let db: f64 = (if b_hi > i + 1u64 { b_hi - i - 1u64 } else { 1u64 }).to_f64()
+                out[i][j] = ((c[i] - c[a]) / da).to_f32()
+                out[i][j + 1u64] = ((c[b_hi] - c[i + 1u64]) / db).to_f32()
+                j = j + 2u64
+            }
+            out[i][j] = (c[i] / total).to_f32()
+            out[i][j + 1u64] = ((c[n] - c[i + 1u64]) / total).to_f32()
+        }
+    }
+    out
+}
+
+pub fn body_matrix(html: str, mc: bool) -> (Vec<f32>, Vec<Vec<f32>>) {
+    let doc = parse_html(trim_page(html))
+    let x = build_features(doc, mc)
+    (move x.page, move x.rows)
+}
